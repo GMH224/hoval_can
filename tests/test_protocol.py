@@ -653,7 +653,7 @@ def test_power_model_options():
     MOD, HC = const.DP_MODULATION, const.DP_STATUS_HC
 
     # source_temp_c: default (16.5 as of v0.3.1 — measured on the analog
-    # gauge during a DHW charge, July 2026), override, garbage
+    # gauge during a DHW charge), override, garbage
     co = _co_with_options({})
     approx("default source_temp_c 16.5 (v0.3.1)", co.source_temp_c, 16.5)
     co = _co_with_options({const.CONF_SOURCE_TEMP: 9.0})
@@ -1148,7 +1148,7 @@ def test_v050_model():
     expect(f"DHW late (T55, ~35%) ~1.6-2.2 kW: {p55:.2f}", 1.4 < p55 < 2.3)
     expect("DHW never flagged out of range", co.model_in_range is True)
 
-    # -- heater rule, replaying the 27 Sep 2026 boost
+    # -- heater rule, replaying a metered boost charge
     co = _co()
     for dp, v in ((SP, 62.0), (DHW, 41.3), (WW, 0), (OP, 0)):
         co._update_dp(dp, v)

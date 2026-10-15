@@ -147,7 +147,7 @@ resumes fabricating data the moment it expires. Hence:
 
 The owner's proposed flat one-hour suppression would also have worked and is
 the same order of magnitude; the tiered version additionally resumes early
-(typically ~6 minutes, per this installation's observed 2026-07-17 restart)
+(typically ~6 minutes, per an observed restart on the reference installation)
 and never resumes into stale integrands, which a bare timer cannot promise.
 
 ### 5. Observability

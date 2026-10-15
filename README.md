@@ -35,7 +35,7 @@ Enter the gateway IP address. Port defaults to 3113. HA tests the connection bef
 |---|---|---|---|
 | **Electric Heater Rated Power** | 3.0 kW | 0.5–12.0 kW | Check unit data plate |
 | **Passive Cooling Power** | 100 W | 0–500 W | Legacy — kept for its own entity's history; **no longer** part of Total Electrical Power/Energy (see below) |
-| **Ground-Loop Source Temperature** | 16.5 °C | −5–25 °C | No CAN datapoint reports this; adjust manually as the ground loop shifts seasonally (read the analog gauge on the line coming *from* the borehole during a long compressor run). Feeds the COP lift calculation. Default measured July 2026 during a DHW charge; ~15 °C expected in winter (200 m borehole, small annual swing) |
+| **Ground-Loop Source Temperature** | 16.5 °C | −5–25 °C | No CAN datapoint reports this; adjust manually as the ground loop shifts seasonally (read the analog gauge on the line coming *from* the borehole during a long compressor run). Feeds the COP lift calculation. Default 16.5 °C, measured on a reference installation with a deep borehole (small annual swing) |
 | **COP Approach Temperature k** | 7.0 °C | 0–15 °C | *(v0.3.1)* Combined evaporator + condenser heat-exchanger approach temperature in the COP lift correction. Preserves the calibrated anchors; prevents the COP from pinning at the 8.5 clamp at small lifts. **Calibration knob:** raise k if the integration over-reads electricity vs. the hardware counter (Total WEZ Electrical Energy, DpId 23009), lower it if it under-reads — each ±1 °C ≈ ∓2–3 % on space-heating electricity. 0 reproduces the pre-v0.3.1 formula |
 | **Brine/Source Pump Power** | 30 W | 0–200 W | Ground-loop circulation pump. Same class of high-efficiency pump as the heating-circuit pump per Hoval's spec sheet — **estimate**, confirm against the actual pump if you can |
 | **Heating Circuit Pump Power** | 20 W | 0–100 W | Median of the pump's own nameplate dynamic range (4–40 W) |
@@ -430,10 +430,10 @@ Live CAN data always overwrites a restored value the moment it arrives. A corrup
 
 ## Changelog
 
-### v0.5.0 — Electrical model calibrated against the house smart meter
+### v0.5.0 — Electrical model calibrated against a reference electricity meter
 
-Calibrated on 29 compressor runs (23 Sep – 7 Oct 2026) against the real house
-load (inverter AC − grid meter, 20 s), and replayed minute-by-minute through
+Calibrated on 29 compressor runs of a reference installation against metered
+electrical load (20 s resolution), and replayed minute-by-minute through
 this code: **−5 % vs. the meter overall (v0.4.0: −12 %)**; space heating −7 %
 (±0.10 kWh/run, was −19 % / ±0.18), DHW incl. heater −3 % (±0.15 kWh/charge,
 was −8 % / ±0.47). Passive cooling is unchanged. Entity IDs are unchanged.
@@ -461,7 +461,7 @@ was −8 % / ±0.47). Passive cooling is unchanged. Entity IDs are unchanged.
   in that charge and stopped, until the tank reaches setpoint. Matched both
   metered boosts (4.22–4.28 kW, 61 min) to ~1 min; removes the false ON at
   charge start and on the 3–15 min tail of normal 47 °C charges. Set
-  *Electric Heater Rated Power* to the measured value (here 4.2 kW).
+  *Electric Heater Rated Power* to your heater's measured or nameplate value.
 - **Per-source datapoints.** The frame's group field is (function group,
   function number); DpIds 29051 (HC1/DHW/heat pump), 0 (outdoor/HC1/room
   unit) and 4005 now only accept their own source — fixes the 30-s drops of
@@ -578,8 +578,8 @@ Home Assistant is now **2025.12**.
   integration over-reads electricity, lower if it under-reads (±1 °C ≈ ∓2–3 %
   on space-heating electricity).
 - **Ground-Loop Source Temperature default 12.5 → 16.5 °C** — measured on the
-  analog Erdsonde gauge during an active DHW charge (July 2026; 200 m borehole
-  with summer passive-cooling recharge, ~15 °C expected in winter). A value
+  analog brine gauge of a reference installation during an active DHW charge
+  (deep borehole with summer passive-cooling recharge, small annual swing). A value
   you already saved in Options is **not** changed — the new default only
   applies to fresh installs or if you reset the field.
 - **Blended regime transition (38–42 °C)** replaces the hard 40 °C split —

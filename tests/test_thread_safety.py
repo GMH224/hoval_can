@@ -232,7 +232,7 @@ def test_registered_targets_are_loop_safe() -> None:
 
     # The specific signal from the production traceback.
     heater = [t for sig, t in recorded if sig.endswith("_electric_heater")]
-    check("the electric_heater signal (crash in the 2026-09-03 log) is loop-safe",
+    check("the electric_heater signal (crash seen in a production log) is loop-safe",
           bool(heater) and all(infer_job_type(t) == CALLBACK for t in heater))
 
 

@@ -70,7 +70,7 @@ COOLING_POWER_MAX        = 500.0        # W
 # reports this — the Rücklauf/Vorlauf Erdsonde gauges on this installation are
 # analog-only. Manual, seasonally-adjusted estimate; feeds the COP lift calc.
 # Default raised 12.5 → 16.5 °C in v0.3.1: measured on the analog gauge during
-# an active DHW charge (July 2026, 200 m borehole with summer passive-cooling
+# an active DHW charge (reference installation: deep borehole, summer passive-cooling
 # recharge — expected winter value ~15 °C, so the annual swing is small).
 CONF_SOURCE_TEMP             = "source_temp_c"
 DEFAULT_SOURCE_TEMP_C: float = 16.5     # °C
@@ -183,8 +183,8 @@ DHW_STATUS_CHARGING = 8
 HC_STATUS_PASSIVE_COOLING = 9   # status_heating_circuit value for passive cooling
 
 # ── Measured electrical model (v0.5.0) ──────────────────────────────────────
-# Calibrated against the house smart meter (inverter AC − grid meter, 20 s),
-# 29 compressor runs 23 Sep – 7 Oct 2026, UltraSource T comfort (13), constant
+# Calibrated against a reference electricity meter (20 s resolution),
+# 29 compressor runs of a reference UltraSource T comfort (13), constant
 # ~16.5 °C borehole. Values are TOTAL heat-pump draw INCLUDING the brine and
 # heating-circuit pumps; the compressor term is derived by subtracting the
 # configured pump wattages so Total Electrical Power reproduces the measurement
@@ -211,7 +211,7 @@ HC_STATUS_PASSIVE_COOLING = 9   # status_heating_circuit value for passive cooli
 # DHW+heater −3 % (±0.15 kWh/charge); old thermal/COP model −19 % / −8 %.
 # NOT identifiable from the Sep/Oct data: whether COP drops further at high
 # load (larger HX approach) and whether the brine sags during long high-load
-# runs (200 m borehole, ~50 W/m extraction at full power). Both would make the
+# runs (borehole extraction per metre rises sharply at full power). Both would make the
 # real draw on cold days HIGHER than modelled → model_in_range flag above
 # SH_VALIDATED_MAX_MODULATION.
 MODEL_Q_AT_MIN_KW: float   = 7.1     # kW_th at 30 % modulation, 16.5 °C brine
@@ -221,7 +221,7 @@ MODEL_ETA: float           = 0.795   # effective Carnot fraction (fitted)
 MODEL_APPROACH_K: float    = 22.3    # K, lumped approach (fitted, with η)
 SH_VALIDATED_MAX_MODULATION: float = 45.0
 # DHW: the controller holds ~70 % until T_gen ≈ 50 °C, then winds modulation
-# down to ~33 % by 55.5 °C (seen in all charges, incl. 1-min polls on 2 Oct).
+# down to ~33 % by 55.5 °C (seen in all charges, incl. one charge with 1-min polls).
 # Modulation itself is only polled every ~15 min, so during a charge it is
 # derived from T_gen (polled every ~75 s) via this controller curve.
 DHW_MODULATION_CURVE: tuple[tuple[float, float], ...] = ((50.0, 70.0), (55.5, 33.0))
@@ -229,7 +229,7 @@ DHW_MODULATION_CURVE: tuple[tuple[float, float], ...] = ((50.0, 70.0), (55.5, 33
 # Electric heater (Heizstab) — v0.5.0 rule. Only the weekly legionella/boost
 # charge (setpoint 62 °C, above what the heat pump can reach) uses it: the
 # controller charges with the compressor up to ~52 °C, stops it, and the heater
-# finishes the charge (measured 4.22–4.28 kW, 61 min, both Sundays). Normal
+# finishes the charge (measured 4.22–4.28 kW, 61 min, on two metered boosts). Normal
 # 47 °C charges keep status 8 for 3–15 min after the compressor stops with NO
 # heater — the old rule (compressor off + below setpoint) could misfire there.
 HEATER_BOOST_MIN_SETPOINT: float = 55.0   # °C — DHW setpoint beyond HP reach

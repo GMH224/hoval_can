@@ -10,12 +10,11 @@ Every change is exercised by executing the real code
 
 ## Motivation
 
-Field data from this installation (UltraSource T comfort (13), 200 m
-borehole) exposed three accuracy limits in the v0.3.0 power model:
+Field data from the reference installation (UltraSource T comfort (13),
+ground-source borehole) exposed three accuracy limits in the v0.3.0 power model:
 
 1. **Source temperature**: the 12.5 °C default was an initial estimate; the
-   analog Erdsonde gauge read **16.5 °C during an active DHW charge**
-   (July 2026). The passively-recharged deep borehole should stay ~15 °C
+   analog brine gauge read **16.5 °C during an active DHW charge**. The passively-recharged deep borehole should stay ~15 °C
    even in winter, so v0.3.0 systematically over-estimated the lift and
    therefore electrical consumption (~10 % DHW, ~20 % SH at typical points).
 2. **Bare-lift divergence**: with a 16.5 °C source and floor-heating flow

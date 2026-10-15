@@ -2,9 +2,9 @@
 
 **Baseline:** Home Assistant Core 2026.9
 **Predecessor:** 0.3.3
-**Audit date:** 2026-09-04
+**Audit date:** September 2026
 **Evidence:** repository source, plus a live production log
-(`home-assistant_2026-09-04T09-58-07_636Z.log`, HA 2026.9, Python 3.14)
+(HA 2026.9, Python 3.14)
 
 ---
 
@@ -117,8 +117,8 @@ Credit where due, and adopted in this release:
 From the supplied production log, HA 2026.9:
 
 ```
-2026-09-03 21:21:35.562 ERROR (SyncWorker_7) [homeassistant.util.logging]
-Exception in <lambda> when dispatching 'hoval_can_01KT…_electric_heater': ()
+<timestamp> ERROR (SyncWorker_7) [homeassistant.util.logging]
+Exception in <lambda> when dispatching 'hoval_can_<entry_id>_electric_heater': ()
   File "/config/custom_components/hoval_can/binary_sensor.py", line 74, in <lambda>
     lambda: self.async_write_ha_state(),
 RuntimeError: Detected that custom integration 'hoval_can' calls
@@ -462,7 +462,7 @@ third-party `hoval_connect` `via_device` deprecation (removal 2027.8).
 4. *Entity* (reference integration) — developers.home-assistant.io/docs/core/entity
 5. *More device registry deprecations, new helpers and validation* — 2026-08-24
 6. *Integration Quality Scale rules* — developers.home-assistant.io
-7. Production log `home-assistant_2026-09-04T09-58-07_636Z.log` (HA 2026.9)
+7. Production log (HA 2026.9, not included)
 
 ---
 

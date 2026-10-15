@@ -209,7 +209,7 @@ flagged `elevated`/`high`; YoY delta reproduces the hand-computed value;
 confidence is monotone under every data-quality degradation and gates
 hard on immaturity; persistence round-trips including the open day.
 
-## Field expectations (this installation, installed July 2026)
+## Field expectations (reference installation, installed mid-summer)
 
 Status will read `insufficient_mode_data` / `insufficient_baseline`
 through the summer; qualifying days begin with the heating season; the

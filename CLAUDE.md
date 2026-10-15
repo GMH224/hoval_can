@@ -3,14 +3,16 @@
 Version 0.5.0. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
 Minimum Home Assistant: 2025.12. Baseline validated against HA 2026.9.
 Read-only. TCP port 3113, proprietary CAN-BUS stream.
-Installation: Hoval UltraSource T comfort (13), 2020, R410A, B0/W35 13.3 kW,
-200 m borehole (analog Erdsonde gauges only — no CAN datapoint for brine temp).
+Reference installation: Hoval UltraSource T comfort (13), B0/W35 13.3 kW,
+ground-source borehole (no CAN datapoint for brine temp). Installation- and
+household-specific facts live in CONFIDENTIAL.md — never committed (.gitignore).
 
 ---
 
 ## v0.5.0 electrical model (supersedes "Dynamic COP" for all energy values)
 
-Calibrated against the house smart meter; see README changelog v0.5.0.
+Calibrated against a reference electricity meter; see README changelog v0.5.0
+and CONFIDENTIAL.md (data sources, entity names, dates).
 - On/off: `heat_pump_active` = DpId 20053 == 1 (polled ~75 s); fallback modulation.
 - `coordinator.heat_pump_total_kw` → `const.model_elec_kw(mod, t_gen, source_temp)`;
   `compressor_elec_kw` = total − brine − heating pump options. All HP/Total
@@ -22,8 +24,8 @@ Calibrated against the house smart meter; see README changelog v0.5.0.
   (group field = fg<<8 | fn; LE frames mask 0x8000).
 - Open: η/Δ are jointly fitted (only SH at 30–42 % in the data) — recalibrate
   with a cold-spell export (outdoor < 5 °C, modulation > 45 %): same method,
-  minute series of house load vs. 20053 runs, fresh-poll points for the fit.
-- Bus facts (passive capture 3 Oct 2026): 23002/23003/84/85 never requested
+  minute series of metered load vs. 20053 runs, fresh-poll points for the fit.
+- Bus facts (passive capture, reference installation): 23002/23003/84/85 never requested
   by the gateway → unavailable passively; 29051/20052 polled every ~15 min;
   7, 2053, 20053 every ~75 s; Hoval 23009 read ~1/3 below the meter.
 
@@ -112,8 +114,8 @@ hard 40 °C split produced mid-DHW-charge. Cosmetic for totals.
 ### Constants to recalibrate (all in const.py)
 ```python
 COP_SOURCE_TEMP     = DEFAULT_SOURCE_TEMP_C  # 16.5 °C (v0.3.1 — measured on
-                                             # the Erdsonde gauge during a DHW
-                                             # charge, July 2026; ~15 expected
+                                             # the brine gauge during a DHW
+                                             # charge; ~15 expected
                                              # in winter). Fallback only —
                                              # normally the CONF_SOURCE_TEMP
                                              # option is passed in.

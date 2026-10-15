@@ -513,7 +513,7 @@ class HovalHeatPumpElecPowerSensor(HovalBaseEntity):
     """Instantaneous electrical power of the heat pump compressor (kW).
 
     v0.5.0: measured model (coordinator.compressor_elec_kw) — on/off from the
-    operating message (DpId 20053, ~75 s), level from the smart-meter
+    operating message (DpId 20053, ~75 s), level from the reference-meter
     calibration (space heating flat, DHW over T_gen), pumps subtracted.
     Attribute `model_in_range` is False while space heating runs above the
     validated modulation (extrapolation). Unknown until on/off is known.
@@ -787,7 +787,7 @@ class HovalStandbyPowerSensor(HovalBaseEntity):
 
 class HovalTotalElecPowerSensor(HovalBaseEntity):
     """Total instantaneous electrical power: heat pump (compressor, v0.5.0
-    physics model calibrated on the smart meter) + electric heater + brine pump +
+    physics model calibrated on a reference meter) + electric heater + brine pump +
     heating-circuit pump + standby. Unknown inputs are treated as 0 (see
     `_update`), so the total reports known loads even before every datapoint
     has been broadcast; a dead/stalled link is surfaced via `available`.
