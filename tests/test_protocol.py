@@ -1179,6 +1179,91 @@ def test_v050_model():
     expect("restart at charge start (tank 42 C) -> no heater", co.electric_heater_on is False)
 
 
+def test_v051_regime_heater():
+    """v0.5.1: compressor job (tank vs house) and heater during boost+heating."""
+    print("== v0.5.1 compressor regime & boost/heating overlap ==")
+    OP, WW, TG, MOD = const.DP_OPMSG, const.DP_STATUS_WW, const.DP_HEAT_GEN, const.DP_MODULATION
+    DHW, SP = const.DP_DHW_ACTUAL, const.DP_DHW_SETPOINT
+
+    def seq(co, *steps):
+        for dp, v in steps:
+            co._update_dp(dp, v)
+
+    # -- metered boost pattern: boost, hand-over, then the
+    #    compressor restarts for SPACE HEATING while the heater finishes
+    co = _co()
+    seq(co, (SP, 62.0), (DHW, 45.0), (TG, 29.0), (MOD, 30.0), (OP, 0), (WW, 0))
+    seq(co, (WW, 8), (OP, 1), (TG, 25.0))
+    expect("charge start, T_gen still cool -> compressor on tank", co.compressor_on_dhw is True)
+    expect("charge start -> no heater", co.electric_heater_on is False)
+    seq(co, (TG, 55.0), (DHW, 50.5))
+    expect("compressor phase, tank 50.5 (fallback must not fire) -> no heater",
+           co.electric_heater_on is False)
+    p_dhw = co.heat_pump_total_kw
+    seq(co, (DHW, 52.0), (OP, 0), (TG, 30.0))
+    expect("hand-over latched", co._dhw_handover_done is True)
+    expect("hand-over -> heater ON", co.electric_heater_on is True)
+    seq(co, (OP, 1), (TG, 30.0), (MOD, 30.0))
+    expect("SH restart during boost -> compressor NOT on tank", co.compressor_on_dhw is False)
+    expect("SH restart during boost -> heater stays ON (v0.5.0 dropped it)",
+           co.electric_heater_on is True)
+    sh = co.heat_pump_total_kw
+    expect(f"compressor computed with SH formula ({sh:.2f} kW < DHW {p_dhw:.2f})", 0.9 < sh < 1.2)
+    seq(co, (MOD, 60.0))
+    expect("SH at 60 % during boost flagged out of range", co.model_in_range is False)
+    seq(co, (DHW, 62.0))
+    expect("tank at setpoint -> heater OFF", co.electric_heater_on is False)
+    seq(co, (WW, 0))
+    expect("latches cleared after charge",
+           not co._dhw_handover_done and not co._dhw_compressor_ran)
+
+    # -- DHW status lag (heating -> DHW switch): T_gen decides
+    co = _co()
+    seq(co, (SP, 62.0), (DHW, 45.0), (WW, 0), (OP, 1), (MOD, 30.0), (TG, 31.0))
+    expect("SH run -> not on tank", co.compressor_on_dhw is False)
+    sh = co.heat_pump_total_kw
+    seq(co, (TG, 46.0))
+    expect("T_gen 46 with status still 0 -> on tank", co.compressor_on_dhw is True)
+    expect(f"power switches to DHW curve ({co.heat_pump_total_kw:.2f} > {sh:.2f})",
+           co.heat_pump_total_kw > sh + 1.0)
+    expect("status lag never fakes a heater", co.electric_heater_on is False)
+
+    # -- normal 47 C charge: SH restart in the status-8 tail -> SH, no heater
+    co = _co()
+    seq(co, (SP, 47.0), (DHW, 40.0), (WW, 8), (OP, 1), (TG, 54.0))
+    seq(co, (OP, 0), (DHW, 47.0), (TG, 32.0), (OP, 1))
+    expect("47 C tail: compressor heats house", co.compressor_on_dhw is False)
+    expect("47 C tail: no heater", co.electric_heater_on is False)
+
+    # -- restart mid-boost while compressor heats the house (latches empty)
+    co = _co()
+    for dp, v in ((SP, 62.0), (DHW, 55.0), (WW, 8), (OP, 1), (TG, 30.0), (MOD, 30.0)):
+        co._data[dp] = v
+    expect("restart, boost + SH running -> heater ON", co.electric_heater_on is True)
+    co._update_dp(TG, 30.5)          # live frame runs the latch update
+    expect("SH running does not count as tank phase", co._dhw_compressor_ran is False)
+    expect("restart, after latch update -> heater still ON", co.electric_heater_on is True)
+
+    # -- restart mid-boost during the compressor phase
+    co = _co()
+    for dp, v in ((SP, 62.0), (DHW, 50.5), (WW, 8), (OP, 1), (TG, 58.0)):
+        co._data[dp] = v
+    co._update_dp(TG, 58.0)
+    expect("restart in compressor phase -> no heater", co.electric_heater_on is False)
+    co._update_dp(OP, 0)
+    expect("then compressor stops -> heater ON", co.electric_heater_on is True)
+
+    # -- PARALLEL_UPDATES declared on both platforms (HA quality scale)
+    import ast, pathlib
+    base = pathlib.Path(__file__).resolve().parent.parent / "custom_components" / "hoval_can"
+    for mod in ("sensor.py", "binary_sensor.py"):
+        tree = ast.parse((base / mod).read_text(encoding="utf-8"))
+        vals = [n.value.value for n in tree.body if isinstance(n, ast.Assign)
+                and any(getattr(t_, "id", None) == "PARALLEL_UPDATES" for t_ in n.targets)
+                and isinstance(n.value, ast.Constant)]
+        expect(f"{mod}: PARALLEL_UPDATES = 0", vals == [0])
+
+
 def main():
     test_cop()
     test_decode()
@@ -1195,6 +1280,7 @@ def main():
     test_health_tracker()
     test_health_cold_start_gate()
     test_v050_model()
+    test_v051_regime_heater()
     print()
     print("RESULT:", "ALL PASS" if not _fails else f"{len(_fails)} FAIL: {_fails}")
     sys.exit(1 if _fails else 0)

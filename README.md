@@ -385,20 +385,24 @@ are never integrated into a day's energy or time.
 
 ## Electric Heater Detection
 
-The Heizstab has no direct CAN-BUS datapoint. Detected as ON when:
+The Heizstab has no direct CAN-BUS datapoint. As of v0.5.1 it is detected as ON when:
 
 1. DHW Status == 8 (DHW charging active)
-2. DHW Temperature < DHW Setpoint
-3. Heat Generator Temp ≤ DHW Temp + 5 °C (pump generator too cool to heat tank)
-4. Compressor Modulation ≤ 1 % (compressor not running)
+2. DHW Setpoint ≥ 55 °C — only a boost/legionella charge (e.g. 62 °C) targets
+   beyond what the heat pump can reach; normal charges never use the heater
+3. DHW Temperature < DHW Setpoint
+4. The compressor has **handed over**: it ran for the tank in this charge and
+   then stopped (after a restart mid-charge: tank ≥ 50 °C)
+5. The compressor is **not charging the tank** right now — it may be running
+   for space heating at the same time
 
-**DHW priority:** a single compressor cannot heat the house and the DHW tank at
-once (3-way diverter / DHW takes priority), so while the tank is charging a
-running compressor is itself doing the heating and the Heizstab is off — it only
-finishes the charge once the heat pump stops. Condition 4 removes false ON
-pulses during the compressor's DHW-charge ramp, when the generator temperature
-lags and condition 3 alone would briefly read true. Verified against a full
-62 °C DHW capture.
+**What a boost looks like on the bus:** the compressor charges the tank to
+~52 °C and stops; the heater finishes to the setpoint. During the heating season
+the controller restarts the compressor for the house meanwhile (heat-generator
+temperature ~28–35 °C, DHW status still 8), so heater and compressor run
+together. Which job the compressor is doing is decided by the heat-generator
+temperature (≥ 44 °C ⇒ tank), because the DHW status lags the real switch by
+up to ~10 min. Verified against metered boost charges.
 
 ---
 
@@ -429,6 +433,34 @@ Live CAN data always overwrites a restored value the moment it arrives. A corrup
 ---
 
 ## Changelog
+
+### v0.5.1 — Heater during boost + space heating, compressor-job detection
+
+Replayed minute-by-minute through this code against a reference electricity
+meter. Space-heating runs and normal DHW charges are **unchanged** (identical
+replay results to v0.5.0); only the cases below change. Entity IDs unchanged,
+passive cooling unchanged.
+
+- **Fixed: heater lost during boost + space heating.** In the heating season
+  the controller restarts the compressor for the house while the heater
+  finishes a boost charge (metered ≈ 5.8–6.4 kW together). v0.5.0 required the
+  compressor to be off and dropped the heater for those 30–40 min, and computed
+  the compressor with the DHW formula. Metered boost charges: v0.5.0 −18 % /
+  −36 %, v0.5.1 **+6 % / −4 %**.
+- **New: compressor job from the heat-generator temperature.** Tank charging if
+  T_gen ≥ 44 °C, or while DHW status is 8 before the compressor has handed
+  over; otherwise space heating. Fixes the ~10 min DHW-status lag on a
+  heating→DHW switch (metered mixed run: v0.5.0 −20 %, v0.5.1 −6 %). Exposed in
+  diagnostics as `compressor_on_dhw`, `dhw_handover_done`.
+- **Restart safety:** the hand-over fallback (tank ≥ 50 °C) is only used when
+  the charge's compressor phase was not observed live, and only tank-charging
+  compressor time counts toward it — both restart cases are covered by tests.
+- **`PARALLEL_UPDATES = 0`** declared on `sensor` and `binary_sensor` (HA
+  integration quality scale); no behaviour change.
+- Docs: the *Electric Heater Detection* section had still described the v0.4
+  rule; now current.
+- Known, unchanged: at > 50 % modulation (cold mornings) space heating reads
+  ~9 % low on average — load-dependent COP term planned with cold-weather data.
 
 ### v0.5.0 — Electrical model calibrated against a reference electricity meter
 

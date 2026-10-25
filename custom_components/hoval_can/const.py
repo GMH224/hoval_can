@@ -233,6 +233,13 @@ DHW_MODULATION_CURVE: tuple[tuple[float, float], ...] = ((50.0, 70.0), (55.5, 33
 # 47 °C charges keep status 8 for 3–15 min after the compressor stops with NO
 # heater — the old rule (compressor off + below setpoint) could misfire there.
 HEATER_BOOST_MIN_SETPOINT: float = 55.0   # °C — DHW setpoint beyond HP reach
+# v0.5.1: which job the compressor is doing. Charging the tank needs a hot
+# heat generator (≥ ~46 °C within 1–2 min of the switch, 52–59 °C during the
+# charge); space heating never exceeded 37.5 °C (outdoor down to 6 °C). The
+# DHW status (2052) lags the real switch by up to ~10 min, and during a boost
+# the compressor restarts for SPACE HEATING while the heater finishes the tank
+# with status still 8 — so status alone cannot tell the two jobs apart.
+DHW_REGIME_MIN_TGEN: float = 44.0         # °C — compressor on & T_gen ≥ this ⇒ DHW
 HEATER_LATCH_FALLBACK_DHW: float = 50.0   # °C — restart mid-charge: tank this
                                           # warm ⇒ compressor phase already done
 

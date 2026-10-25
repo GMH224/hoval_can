@@ -15,6 +15,12 @@ from .const import DOMAIN, connection_signal, heater_signal
 from .coordinator import HovalCANCoordinator, HovalConfigEntry
 
 
+# Push-only platform (local_push, should_poll False): HA never schedules
+# updates, so no parallelism limit applies. Declared explicitly per the HA
+# integration quality scale ("parallel-updates"). v0.5.1.
+PARALLEL_UPDATES = 0
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: HovalConfigEntry,
@@ -30,19 +36,10 @@ async def async_setup_entry(
 class HovalElectricHeaterBinarySensor(BinarySensorEntity):
     """True when the electric DHW heater (Heizstab) is active.
 
-    Detection: ON when all hold simultaneously:
-      1. DHW Status == 8  (system is charging DHW tank)
-      2. DHW Temperature < DHW Setpoint  (target not yet reached)
-      3. Heat Generator Temp ≤ DHW Temp + 5 °C
-         (heat pump generator not hot enough to heat tank — electric only)
-      4. Compressor modulation ≤ 1 %  (compressor not running)
-
-    Condition 4 reflects DHW priority: a single compressor cannot charge the
-    tank and heat the house at once, so while the tank is charging a running
-    compressor is itself doing the heating and the Heizstab is off. It only
-    finishes the charge after the heat pump stops. This suppresses false ON
-    pulses during the compressor's DHW-charge ramp, when the generator
-    temperature lags and condition 3 alone would briefly read true.
+    Detection lives in HovalCANCoordinator.electric_heater_on (v0.5.1): ON
+    during a boost charge (DHW setpoint ≥ 55 °C) after the compressor has
+    handed over, until the tank reaches setpoint — also while the compressor
+    meanwhile runs for space heating. See the coordinator docstring.
     """
 
     _attr_has_entity_name = True

@@ -31,6 +31,12 @@ from .health import HEALTH_STATUS_OPTIONS, STATUS_INSUFF_BASELINE
 _LOGGER = logging.getLogger(__name__)
 _ENERGY_INTERVAL = timedelta(seconds=60)
 
+# Entities are push-updated from the shared coordinator; the few polled
+# diagnostic sensors only read in-memory coordinator state (no I/O per
+# update), so no parallelism limit is needed. Declared explicitly per the HA
+# integration quality scale ("parallel-updates"). v0.5.1.
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
     hass: HomeAssistant,

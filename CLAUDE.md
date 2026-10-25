@@ -1,6 +1,6 @@
 # CLAUDE.md — Hoval CAN Integration Developer Context
 
-Version 0.5.0. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
+Version 0.5.1. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
 Minimum Home Assistant: 2025.12. Baseline validated against HA 2026.9.
 Read-only. TCP port 3113, proprietary CAN-BUS stream.
 Reference installation: Hoval UltraSource T comfort (13), B0/W35 13.3 kW,
@@ -9,7 +9,7 @@ household-specific facts live in CONFIDENTIAL.md — never committed (.gitignore
 
 ---
 
-## v0.5.0 electrical model (supersedes "Dynamic COP" for all energy values)
+## v0.5.0/0.5.1 electrical model (supersedes "Dynamic COP" for all energy values)
 
 Calibrated against a reference electricity meter; see README changelog v0.5.0
 and CONFIDENTIAL.md (data sources, entity names, dates).
@@ -17,9 +17,17 @@ and CONFIDENTIAL.md (data sources, entity names, dates).
 - `coordinator.heat_pump_total_kw` → `const.model_elec_kw(mod, t_gen, source_temp)`;
   `compressor_elec_kw` = total − brine − heating pump options. All HP/Total
   power+energy sensors use it and subscribe to `MODEL_INPUT_DPIDS`.
-- DHW modulation from `DHW_MODULATION_CURVE(T_gen)`; SH from polled 20052, floored at 30.
-- Heater rule: status 8 & setpoint ≥ 55 & tank < setpoint & compressor off &
-  (`_dhw_compressor_ran` latch or tank ≥ 50 after restart).
+- Compressor job (v0.5.1, `compressor_on_dhw`): tank if T_gen ≥ `DHW_REGIME_MIN_TGEN`
+  (44 °C) or (status 8 and no hand-over yet); otherwise house. DHW modulation from
+  `DHW_MODULATION_CURVE(T_gen)`; SH from polled 20052, floored at 30.
+- Heater rule (v0.5.1): status 8 & setpoint ≥ 55 & tank < setpoint & hand-over
+  (`_dhw_handover_done`, or tank ≥ 50 when the compressor phase was not observed,
+  i.e. after a restart) & not `compressor_on_dhw`. The compressor MAY run for space
+  heating at the same time — v0.5.0 required it off and lost the heater during
+  boost+heating overlap (−18 % / −36 % per boost; fixed: +6 % / −4 %).
+- Latches: `_dhw_compressor_ran` counts only tank-charging compressor time;
+  `_dhw_handover_done` = ran then stopped; both reset when status leaves 8.
+- `PARALLEL_UPDATES = 0` on sensor + binary_sensor (push / in-memory polls).
 - Parser: `HovalSensorDescription.source=(fg, fn)` filters colliding DpIds
   (group field = fg<<8 | fn; LE frames mask 0x8000).
 - Open: η/Δ are jointly fitted (only SH at 30–42 % in the data) — recalibrate
@@ -143,28 +151,22 @@ Blend m=50: t=38 → 4.3293; t=40 → 4.0805; t=42 → 3.8589 (monotone).
 | Sensor | Subscribes to |
 |--------|--------------|
 | HovalDynamicCOPSensor | dp_20052, dp_7 |
-| HovalHeatPumpElecPowerSensor | dp_29051, dp_20052, dp_7 |
-| HovalHeatPumpElecEnergySensor | dp_29051, dp_20052, dp_7 + 60 s committing tick (v0.3.1) |
-| HovalBrinePumpPowerSensor | dp_20052, cooling_signal |
-| HovalHeatingPumpPowerSensor | dp_20052, cooling_signal |
+| HovalHeatPumpElecPowerSensor | MODEL_INPUT_DPIDS (v0.5.0) |
+| HovalHeatPumpElecEnergySensor | MODEL_INPUT_DPIDS + 60 s committing tick |
+| HovalBrinePumpPowerSensor | dp_20052, dp_20053, cooling_signal |
+| HovalHeatingPumpPowerSensor | dp_20052, dp_20053, cooling_signal |
 | HovalStandbyPowerSensor | connection_signal only (constant value) |
-| HovalTotalElecPowerSensor | dp_29051, dp_20052, dp_7, heater_signal, cooling_signal |
-| HovalTotalElecEnergySensor | dp_29051, dp_20052, dp_7, heater_signal, cooling_signal + 60 s committing tick (v0.3.1) |
+| HovalTotalElecPowerSensor | MODEL_INPUT_DPIDS, heater_signal, cooling_signal |
+| HovalTotalElecEnergySensor | MODEL_INPUT_DPIDS, heater_signal, cooling_signal + 60 s committing tick |
 
 ---
 
 ## Electric heater detection (coordinator.electric_heater_on)
 
-```python
-heater_on = (status_ww == 8 and dhw < dhw_sp
-             and heat_gen <= dhw + 5.0
-             and modulation <= 1.0)   # DHW priority: running compressor = HP charging tank
-```
-Returns None until all four temp/status DpIds received. DHW-priority by design:
-while charging, a running compressor is itself heating the tank, so the Heizstab
-is off; it only finishes once the compressor stops. Recomputed on updates to
-status_ww / dhw / dhw_sp / heat_gen / modulation.
-Rated power from `entry.options["heater_power_kw"]` (default 3.0 kW).
+v0.5.1 rule — see the model section above. Returns None until status_ww, dhw
+and dhw_sp have been received. Recomputed (with the latches) on every
+MODEL_INPUT_DPIDS update. Rated power from `entry.options["heater_power_kw"]`
+(default 3.0 kW — set it to the metered value).
 
 ---
 
@@ -355,7 +357,8 @@ strings.json / translations/en.json   Options UI (7 fields as of v0.3.1)
 3. ~~**COP_SOURCE_TEMP** not yet in options flow~~ — done in v0.3.0
    (`CONF_SOURCE_TEMP`, still a manual seasonal estimate — no CAN datapoint
    reports ground-loop temperature on this installation)
-4. **Winter heater capture** — detection logic correct but not validated live
+4. ~~**Winter heater capture**~~ — validated against metered boosts in v0.5.0/0.5.1
+   (incl. boost + space-heating overlap)
 5. **Write support** — 0x56 frames observed; format partially characterised
 6. **Frame value-field offset** — the parser assumes the value sits at byte 10
    immediately before `FF 02` (per the documented layout). If the device ever

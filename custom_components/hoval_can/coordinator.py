@@ -39,7 +39,7 @@ from .const import (
     DP_HEAT_GEN, DP_MODULATION, DHW_STATUS_CHARGING,
     COMPRESSOR_RUNNING_MODULATION,
     DP_OPMSG, MODEL_INPUT_DPIDS, SH_VALIDATED_MAX_MODULATION,
-    DHW_MODULATION_CURVE, MODEL_MIN_MODULATION,
+    DHW_MODULATION_CURVE, MODEL_MIN_MODULATION, DHW_REGIME_MIN_TGEN,
     HEATER_BOOST_MIN_SETPOINT, HEATER_LATCH_FALLBACK_DHW,
     interp_curve, model_elec_kw,
     PERSISTENT_DPIDS, PERSIST_SAVE_DELAY_S, STORAGE_VERSION,
@@ -116,6 +116,10 @@ class HovalCANCoordinator:
         # v0.5.0: True once the compressor has run during the current DHW
         # charge (status 8). The heater only ever follows a compressor phase.
         self._dhw_compressor_ran: bool = False
+        # v0.5.1: True once the compressor has run AND stopped during the
+        # current DHW charge — the hand-over to the heater on a boost charge.
+        # After it, a running compressor is heating the house, not the tank.
+        self._dhw_handover_done: bool = False
         # v0.5.0: frames dropped because their (group, number) did not match
         # the sensor's expected source — surfaced in diagnostics.
         self._source_mismatch: int = 0
@@ -271,13 +275,45 @@ class HovalCANCoordinator:
         if not active:
             return 0.0
         t_gen_raw = self._data.get(DP_HEAT_GEN)
-        if self._data.get(DP_STATUS_WW) == DHW_STATUS_CHARGING:
+        if self.compressor_on_dhw:      # v0.5.1: regime, not status alone
             t_gen = float(t_gen_raw) if t_gen_raw is not None else 50.0
             mod = interp_curve(t_gen, DHW_MODULATION_CURVE)
         else:
             t_gen = float(t_gen_raw) if t_gen_raw is not None else 30.0
             mod = float(self._data.get(DP_MODULATION) or MODEL_MIN_MODULATION)
         return model_elec_kw(mod, t_gen, self.source_temp_c)
+
+    @property
+    def _dhw_handover(self) -> bool:
+        """Compressor phase of the current DHW charge is over (v0.5.1).
+
+        Latched hand-over. Fallback only when this charge's compressor phase
+        was NOT observed live (restart mid-charge): a tank at
+        ≥ HEATER_LATCH_FALLBACK_DHW, which the compressor only reaches at the
+        very end of its phase. If the phase was observed, the latch decides."""
+        if self._dhw_handover_done:
+            return True
+        if self._dhw_compressor_ran:
+            return False
+        tank = self._data.get(DP_DHW_ACTUAL)
+        return tank is not None and float(tank) >= HEATER_LATCH_FALLBACK_DHW
+
+    @property
+    def compressor_on_dhw(self) -> bool:
+        """True when the running compressor is charging the DHW tank (v0.5.1).
+
+        DHW if T_gen ≥ DHW_REGIME_MIN_TGEN (catches the ~10 min status lag on
+        a heating→DHW switch), or while the DHW status is 8 and the compressor
+        has not yet handed over. After the hand-over on a boost charge, a
+        running compressor with a cool generator is heating the house while
+        the heater finishes the tank (pattern seen on metered boost charges)."""
+        if not self.heat_pump_active:
+            return False
+        t_gen = self._data.get(DP_HEAT_GEN)
+        if t_gen is not None and float(t_gen) >= DHW_REGIME_MIN_TGEN:
+            return True
+        return (self._data.get(DP_STATUS_WW) == DHW_STATUS_CHARGING
+                and not self._dhw_handover)
 
     @property
     def compressor_elec_kw(self) -> float | None:
@@ -297,9 +333,7 @@ class HovalCANCoordinator:
     def model_in_range(self) -> bool:
         """False when space heating runs at a modulation above what the
         measured model was validated for (extrapolation — e.g. cold spells)."""
-        if not self.heat_pump_active:
-            return True
-        if self._data.get(DP_STATUS_WW) == DHW_STATUS_CHARGING:
+        if not self.heat_pump_active or self.compressor_on_dhw:
             return True
         m = self._data.get(DP_MODULATION)
         return m is None or float(m) <= SH_VALIDATED_MAX_MODULATION
@@ -452,6 +486,8 @@ class HovalCANCoordinator:
                 "compressor_elec_kw": self.compressor_elec_kw,
                 "model_in_range": self.model_in_range,
                 "dhw_compressor_ran": self._dhw_compressor_ran,
+                "dhw_handover_done": self._dhw_handover_done,
+                "compressor_on_dhw": self.compressor_on_dhw,
                 "source_mismatch_frames": self._source_mismatch,
                 "pumps_active": self.pumps_active,
             },
@@ -461,21 +497,23 @@ class HovalCANCoordinator:
 
     @property
     def electric_heater_on(self) -> bool | None:
-        """True when the Heizstab is active (derived — no direct DpId). v0.5.0.
+        """True when the Heizstab is active (derived — no direct DpId). v0.5.1.
 
-        Calibrated on two metered boosts (4.22–4.28 kW, 61 min each). ON when
-        all of:
+        Calibrated on metered boosts (4.22–4.28 kW). ON when all of:
           1. DHW charging (status_ww == 8)
           2. setpoint ≥ HEATER_BOOST_MIN_SETPOINT (55 °C) — only the boost
              charge (62 °C) targets beyond what the heat pump reaches; normal
              47 °C charges never use the heater
           3. tank below setpoint
-          4. compressor not running (DHW priority: the controller hands over
-             from compressor to heater at ~52 °C)
-          5. the compressor already ran in this charge (latch) — removes the
-             false ON during the 1–3 min compressor ramp at charge start.
-             After a restart mid-charge the latch is unknown, so a tank at
-             ≥ HEATER_LATCH_FALLBACK_DHW (50 °C) is accepted instead.
+          4. the compressor has handed over (ran, then stopped, in this
+             charge; restart fallback: tank ≥ 50 °C) — no false ON during the
+             compressor ramp at charge start
+          5. the compressor is NOT charging the tank right now
+             (compressor_on_dhw). v0.5.1: it MAY be running for space heating
+             — during the heating season the controller restarts it for the
+             house while the heater finishes the tank (metered: heater +
+             compressor ≈ 5.8–6.4 kW). v0.5.0 required the compressor off and
+             dropped the heater for those 30–40 min (−18 % / −36 % per boost).
         """
         status_ww  = self._data.get(DP_STATUS_WW)
         dhw_actual = self._data.get(DP_DHW_ACTUAL)
@@ -486,10 +524,9 @@ class HovalCANCoordinator:
             return False
         if dhw_sp < HEATER_BOOST_MIN_SETPOINT or dhw_actual >= dhw_sp:
             return False
-        if self.heat_pump_active:
+        if not self._dhw_handover:
             return False
-        return bool(self._dhw_compressor_ran
-                    or dhw_actual >= HEATER_LATCH_FALLBACK_DHW)
+        return not self.compressor_on_dhw
 
     @property
     def passive_cooling_on(self) -> bool | None:
@@ -895,11 +932,18 @@ class HovalCANCoordinator:
                 async_dispatcher_send(self.hass, self._cooling_signal)
 
     def _update_dhw_latch(self) -> None:
-        """Maintain 'compressor ran during this DHW charge' (v0.5.0)."""
+        """Maintain the per-charge latches (v0.5.0 'ran', v0.5.1 'hand-over')."""
+        # 'ran' counts only compressor operation FOR THE TANK: after a restart
+        # mid-boost the compressor may be heating the house, which must not
+        # disable the restart fallback in _dhw_handover.
         if self._data.get(DP_STATUS_WW) != DHW_STATUS_CHARGING:
             self._dhw_compressor_ran = False
+            self._dhw_handover_done = False
         elif self.heat_pump_active:
-            self._dhw_compressor_ran = True
+            if self.compressor_on_dhw:
+                self._dhw_compressor_ran = True
+        elif self._dhw_compressor_ran:
+            self._dhw_handover_done = True
 
     def _set_connected(self, state: bool) -> None:
         if state != self._connected:
