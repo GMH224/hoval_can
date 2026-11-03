@@ -1132,8 +1132,11 @@ def test_v050_model():
     approx("SH start before first poll: mod floored at 30", co.heat_pump_total_kw, 1.01, 0.06)
     co._update_dp(MOD, 70.0); co._update_dp(TG, 35.0)
     hi = co.heat_pump_total_kw
-    expect(f"SH power rises with modulation & flow (70%/35C -> {hi:.2f} kW)", 2.2 < hi < 2.7)
-    expect("mod 70 in SH flagged out of validated range", co.model_in_range is False)
+    # v0.5.2: load-dependent lift -> metered ~2.8 kW at 60-80 % modulation
+    expect(f"SH power rises with modulation & flow (70%/35C -> {hi:.2f} kW)", 2.5 < hi < 3.0)
+    expect("mod 70 in SH now inside validated range (v0.5.2: up to 75 %)", co.model_in_range is True)
+    co._update_dp(MOD, 80.0)
+    expect("mod 80 in SH flagged out of validated range", co.model_in_range is False)
     co._update_dp(MOD, 40.0)
     expect("mod 40 in range", co.model_in_range is True)
     co2 = _co_with_options({const.CONF_SOURCE_TEMP: 12.0})
@@ -1209,8 +1212,8 @@ def test_v051_regime_heater():
            co.electric_heater_on is True)
     sh = co.heat_pump_total_kw
     expect(f"compressor computed with SH formula ({sh:.2f} kW < DHW {p_dhw:.2f})", 0.9 < sh < 1.2)
-    seq(co, (MOD, 60.0))
-    expect("SH at 60 % during boost flagged out of range", co.model_in_range is False)
+    seq(co, (MOD, 80.0))
+    expect("SH at 80 % during boost flagged out of range", co.model_in_range is False)
     seq(co, (DHW, 62.0))
     expect("tank at setpoint -> heater OFF", co.electric_heater_on is False)
     seq(co, (WW, 0))
@@ -1264,6 +1267,101 @@ def test_v051_regime_heater():
         expect(f"{mod}: PARALLEL_UPDATES = 0", vals == [0])
 
 
+def test_v052_stuck_opmsg_and_load():
+    """v0.5.2: stuck operating message override + load-dependent lift."""
+    print("== v0.5.2 stuck operating message & load term ==")
+    OP, WW, TG, MOD = const.DP_OPMSG, const.DP_STATUS_WW, const.DP_HEAT_GEN, const.DP_MODULATION
+    G = const.OPMSG_OVERRIDE_GUARD_S
+
+    class Clock:
+        t = 1000.0
+    def mk():
+        co = _co()
+        co._now = lambda: Clock.t
+        return co
+    def at(co, dt, dp, v):
+        Clock.t += dt
+        co._update_dp(dp, v)
+
+    # -- field case (reference installation): normal stop, then 20053 stays 0 for
+    #    95+ min while fresh modulation frames show the compressor running
+    co = mk()
+    at(co, 0, WW, 0); at(co, 0, TG, 33.0); at(co, 0, OP, 1); at(co, 0, MOD, 34.0)
+    expect("running with opmsg 1", co.heat_pump_active is True)
+    at(co, 60, OP, 0)                                  # normal stop
+    expect("normal stop -> off", co.heat_pump_active is False)
+    at(co, 32, MOD, 30.0)                              # stale value 32 s after stop
+    expect("stale modulation 32 s after stop does NOT override", co.heat_pump_active is False)
+    expect("override flag off", co.opmsg_overridden is False)
+    at(co, 900, MOD, 0.0)                              # next poll: 0
+    at(co, 1500, MOD, 42.0)                            # 40 min later, still opmsg 0
+    expect("fresh modulation long after stop -> running (stuck opmsg)", co.heat_pump_active is True)
+    expect("override flag on", co.opmsg_overridden is True)
+    expect(f"power counted ({co.heat_pump_total_kw:.2f} kW)", co.heat_pump_total_kw > 1.0)
+    at(co, 60, MOD, 50.0)
+    expect("further modulation frames keep it running", co.heat_pump_active is True)
+    at(co, 900, MOD, 0.0)
+    expect("modulation 0 ends the override", co.heat_pump_active is False)
+    expect("override flag off again", co.opmsg_overridden is False)
+
+    # -- opmsg recovers: 1 then normal 0 resets the guard window
+    co = mk()
+    at(co, 0, OP, 1); at(co, 0, MOD, 40.0); at(co, 600, OP, 0)
+    expect("stop after run -> off (old modulation evidence predates the stop)", co.heat_pump_active is False)
+    at(co, G - 10, MOD, 35.0)
+    expect("modulation inside the guard window ignored", co.heat_pump_active is False)
+    at(co, 20, MOD, 35.0)
+    expect("modulation after the guard window counts", co.heat_pump_active is True)
+    at(co, 30, OP, 1); at(co, 600, OP, 0)
+    expect("new normal stop resets -> off", co.heat_pump_active is False)
+
+    # -- startup: first live 20053 frame is 0 -> guard also applies
+    co = mk()
+    at(co, 0, OP, 0); at(co, 30, MOD, 30.0)
+    expect("startup: modulation 30 s after first opmsg 0 ignored", co.heat_pump_active is False)
+
+    # -- repeated 0 frames do not move the guard (stuck sender keeps sending 0)
+    co = mk()
+    at(co, 0, OP, 1); at(co, 60, OP, 0)
+    for _ in range(5):
+        at(co, 75, OP, 0)
+    at(co, 10, MOD, 45.0)
+    expect("repeated 0 frames don't reset the guard -> override", co.heat_pump_active is True)
+
+    # -- restart: 20053 = 0 restored from storage (not a live frame) -> no
+    #    reference for the guard, a (possibly cached) modulation frame must
+    #    not switch the compressor on; the next live 0 starts the guard
+    co = mk()
+    co._data[OP] = 0                                   # seeded like a restore
+    at(co, 0, MOD, 30.0)
+    expect("restored opmsg 0 + first modulation -> off (no live reference)", co.heat_pump_active is False)
+    at(co, 50, OP, 0)                                  # first live frame
+    at(co, 60, MOD, 30.0)
+    expect("restart: modulation inside guard after first live 0 -> off", co.heat_pump_active is False)
+    at(co, G, MOD, 40.0)
+    expect("restart: stuck opmsg still recovered after the guard", co.heat_pump_active is True)
+
+    # -- reconnect clears the evidence (cached frames after reconnect)
+    co._set_connected(True); co._set_connected(False)
+    expect("disconnect clears override evidence", co.heat_pump_active is False
+           and co._opmsg_off_at is None and co._mod_running_at is None)
+    at(co, 10, MOD, 40.0)
+    expect("after reconnect: modulation before any live opmsg -> off", co.heat_pump_active is False)
+
+    # -- no 20053 at all: modulation fallback unchanged
+    co = mk()
+    at(co, 0, MOD, 35.0)
+    expect("no opmsg: modulation fallback", co.heat_pump_active is True)
+
+    # -- load term: unchanged at minimum modulation, higher at high load
+    k = const.MODEL_LOAD_K
+    lo = const.model_elec_kw(30, 30.0, 16.5)
+    expect(f"load term zero at 30 % ({lo:.3f} kW)", abs(lo - 1.049) < 0.01)
+    hi = const.model_elec_kw(70, 38.0, 16.5)
+    expect(f"70 % / 38 C ~2.8-3.0 kW (metered 2.80 at 60-80 %): {hi:.2f}", 2.6 < hi < 3.1)
+    expect("load constant as fitted", abs(k - 0.70) < 1e-9)
+
+
 def main():
     test_cop()
     test_decode()
@@ -1281,6 +1379,7 @@ def main():
     test_health_cold_start_gate()
     test_v050_model()
     test_v051_regime_heater()
+    test_v052_stuck_opmsg_and_load()
     print()
     print("RESULT:", "ALL PASS" if not _fails else f"{len(_fails)} FAIL: {_fails}")
     sys.exit(1 if _fails else 0)

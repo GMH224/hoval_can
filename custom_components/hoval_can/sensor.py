@@ -548,7 +548,8 @@ class HovalHeatPumpElecPowerSensor(HovalBaseEntity):
 
     @property
     def extra_state_attributes(self):
-        return {"model_in_range": self._coord.model_in_range}
+        return {"model_in_range": self._coord.model_in_range,
+                "opmsg_overridden": self._coord.opmsg_overridden}
 
     @callback
     def _update(self) -> None:

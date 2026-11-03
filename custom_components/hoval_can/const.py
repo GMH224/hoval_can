@@ -213,13 +213,22 @@ HC_STATUS_PASSIVE_COOLING = 9   # status_heating_circuit value for passive cooli
 # load (larger HX approach) and whether the brine sags during long high-load
 # runs (borehole extraction per metre rises sharply at full power). Both would make the
 # real draw on cold days HIGHER than modelled → model_in_range flag above
-# SH_VALIDATED_MAX_MODULATION.
+# SH_VALIDATED_MAX_MODULATION. v0.5.2: the first effect is now fitted from
+# autumn field data up to 73 % (MODEL_LOAD_K below); brine sag is still open.
 MODEL_Q_AT_MIN_KW: float   = 7.1     # kW_th at 30 % modulation, 16.5 °C brine
 MODEL_Q_PER_PCT_KW: float  = 0.186   # kW_th per % modulation
 MODEL_MIN_MODULATION: float = 30.0   # % — lowest value ever observed running
 MODEL_ETA: float           = 0.795   # effective Carnot fraction (fitted)
 MODEL_APPROACH_K: float    = 22.3    # K, lumped approach (fitted, with η)
-SH_VALIDATED_MAX_MODULATION: float = 45.0
+# v0.5.2: load-dependent lift. The heat exchangers need a larger temperature
+# difference at higher heat flow, so COP falls faster with load than the
+# constant approach assumed (metered COP ~5.8 at 30 % → ~4.6 at 60–80 %).
+# Extra lift per kW of heat output above the minimum-modulation output.
+# Fitted on 220 fresh-poll meter points, Sep–Nov, modulation 30–73 %:
+# bias at > 50 % modulation −0.18 kW → +0.01 kW, ≤ 40 % unchanged.
+# Provisional — to be re-checked with cold-weather and brine-sensor data.
+MODEL_LOAD_K: float        = 0.70    # K per kW_th above MODEL_Q_AT_MIN_KW
+SH_VALIDATED_MAX_MODULATION: float = 75.0   # v0.5.2: data now covers up to 73 %
 # DHW: the controller holds ~70 % until T_gen ≈ 50 °C, then winds modulation
 # down to ~33 % by 55.5 °C (seen in all charges, incl. one charge with 1-min polls).
 # Modulation itself is only polled every ~15 min, so during a charge it is
@@ -239,7 +248,14 @@ HEATER_BOOST_MIN_SETPOINT: float = 55.0   # °C — DHW setpoint beyond HP reach
 # DHW status (2052) lags the real switch by up to ~10 min, and during a boost
 # the compressor restarts for SPACE HEATING while the heater finishes the tank
 # with status still 8 — so status alone cannot tell the two jobs apart.
-DHW_REGIME_MIN_TGEN: float = 44.0         # °C — compressor on & T_gen ≥ this ⇒ DHW
+DHW_REGIME_MIN_TGEN: float = 44.0
+# v0.5.2: stuck operating message. Observed once (field data): DpId 20053
+# stayed 0 for 95+ min while the compressor ran (likely while the vendor app
+# and the controller display were in use, which changes the gateway's
+# polling). A fresh modulation frame > 0 then proves the compressor runs —
+# but only if it arrives this long after 20053 switched to 0: the controller
+# still reports the old modulation ~30 s after a normal stop.
+OPMSG_OVERRIDE_GUARD_S: float = 180.0         # °C — compressor on & T_gen ≥ this ⇒ DHW
 HEATER_LATCH_FALLBACK_DHW: float = 50.0   # °C — restart mid-charge: tank this
                                           # warm ⇒ compressor phase already done
 
@@ -249,7 +265,8 @@ def model_elec_kw(modulation: float, t_gen: float, t_brine: float) -> float:
     physics model. Caller guarantees the compressor is running."""
     m = max(MODEL_MIN_MODULATION, float(modulation))
     q = MODEL_Q_AT_MIN_KW + MODEL_Q_PER_PCT_KW * (m - MODEL_MIN_MODULATION)
-    lift = max(0.0, float(t_gen) - float(t_brine)) + MODEL_APPROACH_K
+    lift = (max(0.0, float(t_gen) - float(t_brine)) + MODEL_APPROACH_K
+            + MODEL_LOAD_K * (q - MODEL_Q_AT_MIN_KW))          # v0.5.2
     return q * lift / (MODEL_ETA * (float(t_gen) + 273.15))
 
 

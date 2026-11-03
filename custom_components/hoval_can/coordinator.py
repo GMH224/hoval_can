@@ -40,6 +40,7 @@ from .const import (
     COMPRESSOR_RUNNING_MODULATION,
     DP_OPMSG, MODEL_INPUT_DPIDS, SH_VALIDATED_MAX_MODULATION,
     DHW_MODULATION_CURVE, MODEL_MIN_MODULATION, DHW_REGIME_MIN_TGEN,
+    OPMSG_OVERRIDE_GUARD_S,
     HEATER_BOOST_MIN_SETPOINT, HEATER_LATCH_FALLBACK_DHW,
     interp_curve, model_elec_kw,
     PERSISTENT_DPIDS, PERSIST_SAVE_DELAY_S, STORAGE_VERSION,
@@ -120,6 +121,14 @@ class HovalCANCoordinator:
         # current DHW charge — the hand-over to the heater on a boost charge.
         # After it, a running compressor is heating the house, not the tank.
         self._dhw_handover_done: bool = False
+        # v0.5.2: stuck-operating-message guard (monotonic seconds).
+        # _opmsg_off_at: when a LIVE 20053 frame last switched to 0 (or was the
+        #   first live 0 on this connection). Restored values never set it.
+        # _mod_running_at: when the latest modulation frame > threshold
+        #   arrived; cleared by a modulation frame at/below the threshold.
+        # Both are cleared on disconnect (_reset_compressor_evidence).
+        self._opmsg_off_at: float | None = None
+        self._mod_running_at: float | None = None
         # v0.5.0: frames dropped because their (group, number) did not match
         # the sensor's expected source — surfaced in diagnostics.
         self._source_mismatch: int = 0
@@ -253,11 +262,63 @@ class HovalCANCoordinator:
         never send 20053. None until either has been seen."""
         op = self._data.get(DP_OPMSG)
         if op is not None:
-            return int(op) == 1
+            if int(op) == 1:
+                return True
+            return self._modulation_overrides_opmsg
         m = self._data.get(DP_MODULATION)
         if m is None:
             return None
         return float(m) > COMPRESSOR_RUNNING_MODULATION
+
+    @property
+    def _modulation_overrides_opmsg(self) -> bool:
+        """v0.5.2: compressor runs although 20053 says 0 (stuck message).
+
+        True when a live modulation frame > threshold arrived at least
+        OPMSG_OVERRIDE_GUARD_S after 20053 switched to 0, and no modulation
+        frame at/below the threshold has arrived since. A normal stop sets
+        _opmsg_off_at, so the stale modulation value seen right after it never
+        counts. Heat output (29051) is deliberately NOT used: it holds its
+        last value for a long time after a stop.
+
+        Without a live 0-frame on the current connection (_opmsg_off_at None:
+        value restored after a restart, or reconnect) there is no reference
+        for the guard, so the override stays off — the v0.5.1 behaviour."""
+        if self._mod_running_at is None or self._opmsg_off_at is None:
+            return False
+        return self._mod_running_at - self._opmsg_off_at >= OPMSG_OVERRIDE_GUARD_S
+
+    @property
+    def opmsg_overridden(self) -> bool:
+        """True while the stuck-message override is what keeps the
+        compressor 'on' (diagnostics / sensor attribute)."""
+        op = self._data.get(DP_OPMSG)
+        return op is not None and int(op) != 1 and self._modulation_overrides_opmsg
+
+    def _now(self) -> float:
+        """Monotonic clock; separate method so tests and replays can inject time."""
+        return time.monotonic()
+
+    def _reset_compressor_evidence(self) -> None:
+        """v0.5.2: forget override timing when the stream drops. Frames that
+        arrive right after a (re)connect may repeat cached values, so the
+        guard restarts from the next live 20053 frame."""
+        self._opmsg_off_at = None
+        self._mod_running_at = None
+
+    def _track_compressor_evidence(self, dp_id: int, value: Any) -> None:
+        """v0.5.2: record timing of 20053 off-switches and modulation frames.
+        Must run BEFORE the new value is stored (needs the previous 20053)."""
+        if dp_id == DP_OPMSG:
+            prev = self._data.get(DP_OPMSG)
+            if int(value) != 1 and (self._opmsg_off_at is None
+                                    or prev is None or int(prev) == 1):
+                self._opmsg_off_at = self._now()
+        elif dp_id == DP_MODULATION:
+            if float(value) > COMPRESSOR_RUNNING_MODULATION:
+                self._mod_running_at = self._now()
+            else:
+                self._mod_running_at = None
 
     @property
     def heat_pump_total_kw(self) -> float | None:
@@ -488,6 +549,7 @@ class HovalCANCoordinator:
                 "dhw_compressor_ran": self._dhw_compressor_ran,
                 "dhw_handover_done": self._dhw_handover_done,
                 "compressor_on_dhw": self.compressor_on_dhw,
+                "opmsg_overridden": self.opmsg_overridden,
                 "source_mismatch_frames": self._source_mismatch,
                 "pumps_active": self.pumps_active,
             },
@@ -906,6 +968,8 @@ class HovalCANCoordinator:
         return sig
 
     def _update_dp(self, dp_id: int, value: Any) -> None:
+        if dp_id in (DP_OPMSG, DP_MODULATION):
+            self._track_compressor_evidence(dp_id, value)   # v0.5.2
         self._data[dp_id] = value
         self._last_data_mono = time.monotonic()   # feeds the data watchdog
         self._decoded_count += 1
@@ -946,6 +1010,8 @@ class HovalCANCoordinator:
             self._dhw_handover_done = True
 
     def _set_connected(self, state: bool) -> None:
+        if not state:
+            self._reset_compressor_evidence()   # v0.5.2
         if state != self._connected:
             self._connected = state
             async_dispatcher_send(self.hass, self._connection_signal)

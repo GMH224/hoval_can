@@ -434,6 +434,30 @@ Live CAN data always overwrites a restored value the moment it arrives. A corrup
 
 ## Changelog
 
+### v0.5.2 — Stuck operating message, load-dependent COP
+
+Replayed minute-by-minute through this code against a reference electricity
+meter (six exports, about six weeks, restarts emulated). Entity IDs, units and
+options unchanged; passive cooling unchanged.
+
+- **Fixed: a whole run counted as 0 kW when the operating message got stuck.**
+  DpId 20053 can stay at 0 while the compressor runs (seen once: 96 min,
+  probably while the Hoval app and the unit display were both in use). Fresh
+  modulation frames now override a stuck 0, but only ≥ 3 min after a live
+  stop, so the stale modulation value right after a normal stop never counts;
+  a modulation frame of 0 ends it. Never active after a restart or reconnect
+  until a live 20053 frame has been seen. Metered interval: v0.5.1 0 kWh,
+  v0.5.2 2.55 kWh (meter 2.61). No false overrides in the rest of the data.
+  New diagnostic `opmsg_overridden` (diagnostics, and an attribute of the
+  heat-pump electrical power sensor).
+- **Improved: space heating at high modulation.** The lift now grows with heat
+  output (+0.70 K per kW above the minimum-modulation output; zero at 30 %).
+  Runs above 60 % modulation: v0.5.1 −10 %, v0.5.2 −1 %; low-load runs
+  unchanged (−3 %). Normal DHW charges −9.5 % → −3.8 %, boosts −4.4 % → −3.3 %.
+- `model_in_range` now True up to 75 % modulation (data covers up to 73 %).
+- Expect daily heat-pump energy about +1 % on mild days and up to ~+5 % on
+  cold days compared with v0.5.1.
+
 ### v0.5.1 — Heater during boost + space heating, compressor-job detection
 
 Replayed minute-by-minute through this code against a reference electricity

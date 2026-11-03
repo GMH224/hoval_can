@@ -1,6 +1,6 @@
 # CLAUDE.md — Hoval CAN Integration Developer Context
 
-Version 0.5.1. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
+Version 0.5.2. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
 Minimum Home Assistant: 2025.12. Baseline validated against HA 2026.9.
 Read-only. TCP port 3113, proprietary CAN-BUS stream.
 Reference installation: Hoval UltraSource T comfort (13), B0/W35 13.3 kW,
@@ -9,11 +9,19 @@ household-specific facts live in CONFIDENTIAL.md — never committed (.gitignore
 
 ---
 
-## v0.5.0/0.5.1 electrical model (supersedes "Dynamic COP" for all energy values)
+## v0.5.0–0.5.2 electrical model (supersedes "Dynamic COP" for all energy values)
 
 Calibrated against a reference electricity meter; see README changelog v0.5.0
 and CONFIDENTIAL.md (data sources, entity names, dates).
 - On/off: `heat_pump_active` = DpId 20053 == 1 (polled ~75 s); fallback modulation.
+  v0.5.2 stuck-message override: 20053 == 0 but a modulation frame > 1 % that
+  arrived ≥ `OPMSG_OVERRIDE_GUARD_S` (180 s) after the last LIVE switch to 0 →
+  on (`opmsg_overridden`); a modulation frame ≤ 1 % ends it. Restored 20053
+  never sets the reference; `_set_connected(False)` clears the timing. 29051
+  is NOT evidence (holds stale values after stops).
+- Model (v0.5.2): lift = max(0, T_gen − T_src) + 22.3 + `MODEL_LOAD_K`·(Q − 7.1),
+  `MODEL_LOAD_K` = 0.70 K/kW_th (fit on fresh-poll points up to 73 %);
+  `SH_VALIDATED_MAX_MODULATION` = 75.
 - `coordinator.heat_pump_total_kw` → `const.model_elec_kw(mod, t_gen, source_temp)`;
   `compressor_elec_kw` = total − brine − heating pump options. All HP/Total
   power+energy sensors use it and subscribe to `MODEL_INPUT_DPIDS`.
@@ -30,9 +38,11 @@ and CONFIDENTIAL.md (data sources, entity names, dates).
 - `PARALLEL_UPDATES = 0` on sensor + binary_sensor (push / in-memory polls).
 - Parser: `HovalSensorDescription.source=(fg, fn)` filters colliding DpIds
   (group field = fg<<8 | fn; LE frames mask 0x8000).
-- Open: η/Δ are jointly fitted (only SH at 30–42 % in the data) — recalibrate
-  with a cold-spell export (outdoor < 5 °C, modulation > 45 %): same method,
-  minute series of metered load vs. 20053 runs, fresh-poll points for the fit.
+- Open: η/Δ/k_load are jointly fitted with a fixed source temperature —
+  recalibrate with a cold-spell export plus measured brine in/out (December):
+  same method, minute series of metered load vs. runs, fresh-poll points
+  for the fit. Replay harness: feed history events through `_update_dp`
+  with an injected `co._now`; emulate restarts via `_set_connected(False)`.
 - Bus facts (passive capture, reference installation): 23002/23003/84/85 never requested
   by the gateway → unavailable passively; 29051/20052 polled every ~15 min;
   7, 2053, 20053 every ~75 s; Hoval 23009 read ~1/3 below the meter.
@@ -394,7 +404,7 @@ strings.json / translations/en.json   Options UI (7 fields as of v0.3.1)
 
 ## Tests
 `python3 tests/run_all.py` runs all five suites (one subprocess each, since
-every suite installs its own `sys.modules` HA stubs). 317 checks, exit 0 == pass.
+every suite installs its own `sys.modules` HA stubs). 394 checks (v0.5.2), exit 0 == pass.
 Individually: `test_protocol`, `test_health`, `test_thread_safety`,
 `test_config_flow`, `test_lifecycle`. All standalone (stub HA, including a
 functional in-memory `Store` stub); only `voluptuous` is required, for the
