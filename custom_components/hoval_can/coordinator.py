@@ -40,7 +40,7 @@ from .const import (
     COMPRESSOR_RUNNING_MODULATION,
     DP_OPMSG, MODEL_INPUT_DPIDS, SH_VALIDATED_MAX_MODULATION,
     DHW_MODULATION_CURVE, MODEL_MIN_MODULATION, DHW_REGIME_MIN_TGEN,
-    OPMSG_OVERRIDE_GUARD_S,
+    OPMSG_OVERRIDE_GUARD_S, OPMSG_FRESH_S, MODULATION_FRESH_S, OPMSG_STALE_WARN_S,
     HEATER_BOOST_MIN_SETPOINT, HEATER_LATCH_FALLBACK_DHW,
     interp_curve, model_elec_kw,
     PERSISTENT_DPIDS, PERSIST_SAVE_DELAY_S, STORAGE_VERSION,
@@ -129,6 +129,18 @@ class HovalCANCoordinator:
         # Both are cleared on disconnect (_reset_compressor_evidence).
         self._opmsg_off_at: float | None = None
         self._mod_running_at: float | None = None
+        # v0.5.3: when each datapoint was last RECEIVED on this connection
+        # (every frame, changed or not; injectable clock _now). Restored values
+        # have no entry. Cleared on disconnect.
+        self._rx_at: dict[int, float] = {}
+        self._connected_at: float | None = None
+        self._opmsg_stale_warned: bool = False
+        # v0.5.3: space-heating modulation prior for the minutes of a run
+        # before its first modulation poll (polled only every ~15 min).
+        self._sh_mod_prior: float | None = None
+        self._run_started_at: float | None = None
+        self._run_mod_seen: bool = False
+        self._was_active: bool | None = None
         # v0.5.0: frames dropped because their (group, number) did not match
         # the sensor's expected source — surfaced in diagnostics.
         self._source_mismatch: int = 0
@@ -251,24 +263,68 @@ class HovalCANCoordinator:
             watts = DEFAULT_STANDBY_POWER_W
         return max(0.0, watts) / 1000.0
 
+    def _fresh(self, dp_id: int, max_age_s: float, grace: bool = False) -> bool:
+        """v0.5.3: was this datapoint received within max_age_s?
+
+        With ``grace``, a value without a receive time on this connection
+        (restored at startup, or carried over a reconnect) counts as fresh
+        during the first max_age_s after the connection came up — the window
+        in which a live frame would normally have replaced it. Used for 20053
+        only (keeps the v0.5.x startup behaviour); a restored modulation is
+        never evidence of a running compressor."""
+        now = self._now()
+        rx = self._rx_at.get(dp_id)
+        if rx is not None:
+            return now - rx <= max_age_s
+        return (grace and dp_id in self._data and self._connected_at is not None
+                and now - self._connected_at <= max_age_s)
+
+    @property
+    def opmsg_fresh(self) -> bool:
+        """v0.5.3: 20053 is current (received within OPMSG_FRESH_S)."""
+        return self._fresh(DP_OPMSG, OPMSG_FRESH_S, grace=True)
+
     @property
     def heat_pump_active(self) -> bool | None:
         """True when the compressor is running.
 
         v0.5.0: primary source is the WEZ operating message (DpId 20053,
-        1 = running), which the gateway polls every ~75 s and which matched
-        the metered start/stop within ~1 min. Modulation (20052) is only
-        polled every ~15 min, so it is now a fallback for installations that
-        never send 20053. None until either has been seen."""
+        1 = running), polled every ~75 s, matched the metered start/stop
+        within ~1 min (92 of 93 starts in the field data).
+        v0.5.2: a fresh 0 is overridden by a modulation frame > threshold
+        that arrived ≥ OPMSG_OVERRIDE_GUARD_S after the live stop.
+        v0.5.3: 20053 is only trusted while FRESH. The gateway can stop
+        polling it (seen after a setpoint change in the vendor app): its last
+        value then stays in memory for hours. Stale 20053 → on/off from the
+        modulation (20052) while that is fresh; nothing fresh → off.
+        None until either datapoint has been seen."""
         op = self._data.get(DP_OPMSG)
-        if op is not None:
+        if op is not None and self.opmsg_fresh:
             if int(op) == 1:
                 return True
             return self._modulation_overrides_opmsg
         m = self._data.get(DP_MODULATION)
-        if m is None:
+        if m is not None and self._fresh(DP_MODULATION, MODULATION_FRESH_S):
+            return float(m) > COMPRESSOR_RUNNING_MODULATION
+        if op is None and m is None:
             return None
-        return float(m) > COMPRESSOR_RUNNING_MODULATION
+        return False
+
+    @property
+    def onoff_source(self) -> str:
+        """v0.5.3: which evidence decides compressor on/off right now
+        (diagnostics / sensor attribute)."""
+        op = self._data.get(DP_OPMSG)
+        if op is not None and self.opmsg_fresh:
+            if int(op) != 1 and self._modulation_overrides_opmsg:
+                return "modulation_override"
+            return "operating_message"
+        m = self._data.get(DP_MODULATION)
+        if m is not None and self._fresh(DP_MODULATION, MODULATION_FRESH_S):
+            return "modulation"
+        if op is None and m is None:
+            return "none"
+        return "stale"
 
     @property
     def _modulation_overrides_opmsg(self) -> bool:
@@ -290,10 +346,11 @@ class HovalCANCoordinator:
 
     @property
     def opmsg_overridden(self) -> bool:
-        """True while the stuck-message override is what keeps the
-        compressor 'on' (diagnostics / sensor attribute)."""
+        """True while the compressor counts as running although 20053 says
+        0 — by the v0.5.2 override (fresh 0) or the v0.5.3 modulation fallback
+        (stale 20053). Diagnostics / sensor attribute."""
         op = self._data.get(DP_OPMSG)
-        return op is not None and int(op) != 1 and self._modulation_overrides_opmsg
+        return op is not None and int(op) != 1 and bool(self.heat_pump_active)
 
     def _now(self) -> float:
         """Monotonic clock; separate method so tests and replays can inject time."""
@@ -305,6 +362,10 @@ class HovalCANCoordinator:
         guard restarts from the next live 20053 frame."""
         self._opmsg_off_at = None
         self._mod_running_at = None
+        self._rx_at.clear()            # v0.5.3: nothing is fresh any more
+        self._connected_at = None
+        self._was_active = None        # run start unknown after a gap
+        self._run_started_at = None
 
     def _track_compressor_evidence(self, dp_id: int, value: Any) -> None:
         """v0.5.2: record timing of 20053 off-switches and modulation frames.
@@ -341,8 +402,24 @@ class HovalCANCoordinator:
             mod = interp_curve(t_gen, DHW_MODULATION_CURVE)
         else:
             t_gen = float(t_gen_raw) if t_gen_raw is not None else 30.0
-            mod = float(self._data.get(DP_MODULATION) or MODEL_MIN_MODULATION)
+            mod = self._sh_modulation()
         return model_elec_kw(mod, t_gen, self.source_temp_c)
+
+    def _sh_modulation(self) -> float:
+        """Space-heating modulation for the model (v0.5.3).
+
+        20052 is polled only every ~15 min. Until the first poll of a run the
+        stored value belongs to the previous run or the stop (0 → floor 30 %),
+        which read 19 % low over those minutes in the field data. Use the
+        first polled modulation of the previous space-heating run instead
+        (−7 %, lowest per-run error of the priors tested). Unknown run start
+        (after a restart/reconnect) → stored value, as before."""
+        m = self._data.get(DP_MODULATION)
+        rx = self._rx_at.get(DP_MODULATION)
+        if (self._run_started_at is not None and self._sh_mod_prior is not None
+                and (rx is None or rx < self._run_started_at)):
+            return self._sh_mod_prior
+        return float(m or MODEL_MIN_MODULATION)
 
     @property
     def _dhw_handover(self) -> bool:
@@ -550,6 +627,13 @@ class HovalCANCoordinator:
                 "dhw_handover_done": self._dhw_handover_done,
                 "compressor_on_dhw": self.compressor_on_dhw,
                 "opmsg_overridden": self.opmsg_overridden,
+                "onoff_source": self.onoff_source,
+                "sh_modulation_prior": self._sh_mod_prior,
+                "input_age_s": {
+                    str(d): (round(self._now() - self._rx_at[d], 1)
+                             if d in self._rx_at else None)
+                    for d in sorted(MODEL_INPUT_DPIDS)
+                },
                 "source_mismatch_frames": self._source_mismatch,
                 "pumps_active": self.pumps_active,
             },
@@ -914,7 +998,11 @@ class HovalCANCoordinator:
             little_endian = True
         elif cmd == CMD_READ_RESP_BE:
             if group in SCHEDULE_GROUPS:
-                return
+                # v0.5.3: group 60/254 also carries DpIds 30 and 34; let a
+                # datapoint through only if it declares exactly this source.
+                sdesc = SENSOR_BY_DPID.get(dp_id)
+                if sdesc is None or sdesc.source != (group >> 8, group & 0xFF):
+                    return
             little_endian = False
         else:
             return
@@ -971,6 +1059,7 @@ class HovalCANCoordinator:
         if dp_id in (DP_OPMSG, DP_MODULATION):
             self._track_compressor_evidence(dp_id, value)   # v0.5.2
         self._data[dp_id] = value
+        self._rx_at[dp_id] = self._now()                    # v0.5.3
         self._last_data_mono = time.monotonic()   # feeds the data watchdog
         self._decoded_count += 1
         async_dispatcher_send(self.hass, self._dp_signal(dp_id))
@@ -983,6 +1072,7 @@ class HovalCANCoordinator:
             self._schedule_persist()
 
         if dp_id in MODEL_INPUT_DPIDS:
+            self._update_run_state(dp_id, value)            # v0.5.3
             self._update_dhw_latch()
             new_state = self.electric_heater_on
             if new_state != self._heater_on:
@@ -994,6 +1084,39 @@ class HovalCANCoordinator:
             if new_cooling != self._cooling_on:
                 self._cooling_on = new_cooling
                 async_dispatcher_send(self.hass, self._cooling_signal)
+
+    def _update_run_state(self, dp_id: int, value: Any) -> None:
+        """v0.5.3: run-start tracking for the modulation prior, and a warning
+        when 20053 has gone silent while other model inputs keep arriving."""
+        active = bool(self.heat_pump_active)
+        if active and self._was_active is False:
+            # receive time of the frame that revealed the start, so that a
+            # modulation frame which itself starts the run counts as fresh
+            self._run_started_at = self._rx_at.get(dp_id, self._now())
+            self._run_mod_seen = False
+        elif not active:
+            self._run_started_at = None
+        self._was_active = active
+        if (dp_id == DP_MODULATION and active and not self._run_mod_seen
+                and self._run_started_at is not None
+                and float(value) > COMPRESSOR_RUNNING_MODULATION
+                and not self.compressor_on_dhw):
+            self._sh_mod_prior = float(value)
+            self._run_mod_seen = True
+        if DP_OPMSG in self._data or DP_OPMSG in self._rx_at:
+            rx = self._rx_at.get(DP_OPMSG)
+            ref = rx if rx is not None else self._connected_at
+            if ref is not None and self._now() - ref > OPMSG_STALE_WARN_S:
+                if not self._opmsg_stale_warned:
+                    self._opmsg_stale_warned = True
+                    _LOGGER.warning(
+                        "Hoval CAN: operating message (DpId 20053) not received "
+                        "for %.0f min — the gateway stopped polling it; "
+                        "compressor on/off now follows the modulation (20052).",
+                        (self._now() - ref) / 60.0)
+            elif self._opmsg_stale_warned and rx is not None:
+                self._opmsg_stale_warned = False
+                _LOGGER.info("Hoval CAN: operating message (DpId 20053) received again.")
 
     def _update_dhw_latch(self) -> None:
         """Maintain the per-charge latches (v0.5.0 'ran', v0.5.1 'hand-over')."""
@@ -1012,6 +1135,8 @@ class HovalCANCoordinator:
     def _set_connected(self, state: bool) -> None:
         if not state:
             self._reset_compressor_evidence()   # v0.5.2
+        elif not self._connected:
+            self._connected_at = self._now()    # v0.5.3: freshness grace
         if state != self._connected:
             self._connected = state
             async_dispatcher_send(self.hass, self._connection_signal)

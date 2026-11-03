@@ -248,14 +248,22 @@ HEATER_BOOST_MIN_SETPOINT: float = 55.0   # °C — DHW setpoint beyond HP reach
 # DHW status (2052) lags the real switch by up to ~10 min, and during a boost
 # the compressor restarts for SPACE HEATING while the heater finishes the tank
 # with status still 8 — so status alone cannot tell the two jobs apart.
-DHW_REGIME_MIN_TGEN: float = 44.0
-# v0.5.2: stuck operating message. Observed once (field data): DpId 20053
-# stayed 0 for 95+ min while the compressor ran (likely while the vendor app
-# and the controller display were in use, which changes the gateway's
-# polling). A fresh modulation frame > 0 then proves the compressor runs —
-# but only if it arrives this long after 20053 switched to 0: the controller
-# still reports the old modulation ~30 s after a normal stop.
-OPMSG_OVERRIDE_GUARD_S: float = 180.0         # °C — compressor on & T_gen ≥ this ⇒ DHW
+DHW_REGIME_MIN_TGEN: float = 44.0          # °C — compressor on & T_gen ≥ this ⇒ DHW
+# v0.5.2: stuck operating message. A fresh modulation frame > 0 proves the
+# compressor runs although 20053 says 0 — but only if it arrives this long
+# after 20053 switched to 0: the controller still reports the old modulation
+# ~30 s after a normal stop.
+OPMSG_OVERRIDE_GUARD_S: float = 180.0
+# v0.5.3: datapoint freshness. The gateway decides which datapoints it polls,
+# and a setpoint change in the vendor app changed that set in the field: 20053
+# kept its last value (0) for hours while the compressor ran (start counter,
+# modulation and meter all showed the run). The integration therefore tracks
+# when each datapoint was last RECEIVED (every frame, changed or not) and only
+# trusts values that are fresh. 20053 is normally polled every ~75 s,
+# modulation (20052) every ~15 min (more often while the app is in use).
+OPMSG_FRESH_S: float = 300.0        # s — 20053 older than this is not trusted
+MODULATION_FRESH_S: float = 1200.0  # s — fallback on/off from 20052 within this
+OPMSG_STALE_WARN_S: float = 600.0   # s — log a warning once per stale episode
 HEATER_LATCH_FALLBACK_DHW: float = 50.0   # °C — restart mid-charge: tank this
                                           # warm ⇒ compressor phase already done
 
@@ -583,7 +591,7 @@ SENSOR_DESCRIPTIONS: tuple[HovalSensorDescription, ...] = (
     # ── Thermal power & performance ───────────────────────────────────────
     HovalSensorDescription(30,  "heat_pump_power",
         "Heat Pump Power",                 "U8",  0, "%",  None, SC.MEASUREMENT,
-        "mdi:heat-pump"),
+        "mdi:heat-pump", source=(60, 254)),   # v0.5.3: only sent from 60/254
     HovalSensorDescription(8,   "power_limit",
         "Power Limit",                     "S16", 1, "%",  None, SC.MEASUREMENT,
         "mdi:gauge"),
@@ -608,7 +616,8 @@ SENSOR_DESCRIPTIONS: tuple[HovalSensorDescription, ...] = (
     HovalSensorDescription(2053, "status_heat_pump",
         "Heat Pump Status",                "U8",  0, "",   None, None, "mdi:heat-pump"),
     HovalSensorDescription(34,   "operating_status",
-        "Operating Status",                "U8",  0, "",   None, None, "mdi:information"),
+        "Operating Status",                "U8",  0, "",   None, None, "mdi:information",
+        source=(60, 254)),                    # v0.5.3: only sent from 60/254
     HovalSensorDescription(20051, "wez_fa_status",
         "WEZ FA Status",                   "U8",  0, "",   None, None,
         "mdi:heat-pump-outline", EC.DIAGNOSTIC, enabled_default=False),

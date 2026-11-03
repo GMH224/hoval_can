@@ -434,6 +434,39 @@ Live CAN data always overwrites a restored value the moment it arrives. A corrup
 
 ## Changelog
 
+### v0.5.3 — On/off from fresh evidence only (silent datapoints)
+
+Fixes the "0 kW while the compressor runs" seen with v0.5.1 and v0.5.2. Entity
+IDs, units and options unchanged; passive cooling unchanged.
+
+- **Root cause:** the gateway decides which datapoints it polls, and a
+  setpoint change in the vendor app changed that set. The WEZ operating
+  message (DpId 20053, the on/off source since v0.5.0) then kept its last
+  value — 0 — for hours while the compressor ran. Home Assistant history only
+  records changes, so a value that stops arriving looks like a constant one.
+  v0.5.2's override could not act after the upgrade restart because it waited
+  for a live 20053 frame that never came.
+- **Fixed:** the integration now records when every datapoint was last
+  *received*. 20053 is trusted only while fresh (≤ 5 min; normally every
+  75 s). When it goes silent, on/off follows the compressor modulation (20052)
+  while that is fresh (≤ 20 min). Nothing fresh → off. A restored value is
+  never evidence of a running compressor (20053 gets a 5-min grace after
+  start-up). Replay of the field event: v0.5.1 0 kWh, v0.5.2 after a restart
+  0.5 kWh, v0.5.3 2.2–2.8 kWh (meter 2.7 kWh). No change anywhere else in six
+  weeks of data.
+- **New:** attribute `onoff_source` on *Heat Pump Electrical Power*
+  (`operating_message`, `modulation_override`, `modulation`, `stale`), input
+  ages in diagnostics, and a log warning when 20053 has not arrived for 10 min.
+- **Improved:** at the start of a space-heating run, before the first
+  modulation poll, the model uses the previous run's first polled modulation
+  instead of 30 % (those minutes: −19 % → −7 %). Space heating overall
+  −6.4 % → −5.1 % and −10.1 % → −8.8 % (whole-run energy, two periods).
+- **Fixed:** *Heat Pump Power* (DpId 30) and *Operating Status* (DpId 34)
+  showed "Unknown": their frames come from a group the parser dropped. They
+  now decode (meaning still to be confirmed).
+- Known, unchanged: remaining calibration bias (space heating −5 … −9 %,
+  normal DHW charges ~−15 %) — December recalibration with measured brine.
+
 ### v0.5.2 — Stuck operating message, load-dependent COP
 
 Replayed minute-by-minute through this code against a reference electricity

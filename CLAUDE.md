@@ -1,6 +1,6 @@
 # CLAUDE.md — Hoval CAN Integration Developer Context
 
-Version 0.5.2. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
+Version 0.5.3. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
 Minimum Home Assistant: 2025.12. Baseline validated against HA 2026.9.
 Read-only. TCP port 3113, proprietary CAN-BUS stream.
 Reference installation: Hoval UltraSource T comfort (13), B0/W35 13.3 kW,
@@ -9,16 +9,30 @@ household-specific facts live in CONFIDENTIAL.md — never committed (.gitignore
 
 ---
 
-## v0.5.0–0.5.2 electrical model (supersedes "Dynamic COP" for all energy values)
+## v0.5.0–0.5.3 electrical model (supersedes "Dynamic COP" for all energy values)
 
 Calibrated against a reference electricity meter; see README changelog v0.5.0
 and CONFIDENTIAL.md (data sources, entity names, dates).
-- On/off: `heat_pump_active` = DpId 20053 == 1 (polled ~75 s); fallback modulation.
-  v0.5.2 stuck-message override: 20053 == 0 but a modulation frame > 1 % that
-  arrived ≥ `OPMSG_OVERRIDE_GUARD_S` (180 s) after the last LIVE switch to 0 →
-  on (`opmsg_overridden`); a modulation frame ≤ 1 % ends it. Restored 20053
-  never sets the reference; `_set_connected(False)` clears the timing. 29051
-  is NOT evidence (holds stale values after stops).
+- On/off (v0.5.3, `heat_pump_active`): ONLY FRESH EVIDENCE. `_rx_at[dp]` = receive
+  time of every frame (changed or not; clock `_now`, cleared on disconnect).
+  20053 fresh (≤ `OPMSG_FRESH_S` 300 s; restored value gets that grace after
+  connect) → 1 on / 0 off unless the v0.5.2 override below. 20053 stale →
+  modulation if fresh (≤ `MODULATION_FRESH_S` 1200 s; restored never counts).
+  Nothing fresh → off. `onoff_source` attribute/diagnostics. WHY: the gateway
+  chooses what it polls; a setpoint change in the vendor app left 20053 frozen
+  at 0 for hours while the compressor ran. HA history only records changes —
+  replays must synthesise poll repeats (75 s / 900 s, a change replaces the
+  poll it falls on) and validation needs a frame-level capture.
+  v0.5.2 override (fresh 20053 == 0): a modulation frame > 1 % that arrived
+  ≥ `OPMSG_OVERRIDE_GUARD_S` (180 s) after the last LIVE switch to 0 → on; a
+  modulation frame ≤ 1 % ends it. `opmsg_overridden` = running although 20053
+  says 0. 29051 is NOT evidence (holds stale values after stops); 2053 is a
+  day/night schedule (1 from ~05:30 to ~20:30), NOT compressor state.
+- SH modulation (v0.5.3 `_sh_modulation`): before the first poll of a run,
+  the previous SH run's first polled modulation (`_sh_mod_prior`); unknown run
+  start → stored value.
+- Parser (v0.5.3): inside SCHEDULE_GROUPS a DpId passes only if its `source`
+  equals that group (30, 34 from 60/254).
 - Model (v0.5.2): lift = max(0, T_gen − T_src) + 22.3 + `MODEL_LOAD_K`·(Q − 7.1),
   `MODEL_LOAD_K` = 0.70 K/kW_th (fit on fresh-poll points up to 73 %);
   `SH_VALIDATED_MAX_MODULATION` = 75.
@@ -404,7 +418,7 @@ strings.json / translations/en.json   Options UI (7 fields as of v0.3.1)
 
 ## Tests
 `python3 tests/run_all.py` runs all five suites (one subprocess each, since
-every suite installs its own `sys.modules` HA stubs). 394 checks (v0.5.2), exit 0 == pass.
+every suite installs its own `sys.modules` HA stubs). 427 checks (v0.5.3), exit 0 == pass.
 Individually: `test_protocol`, `test_health`, `test_thread_safety`,
 `test_config_flow`, `test_lifecycle`. All standalone (stub HA, including a
 functional in-memory `Store` stub); only `voluptuous` is required, for the

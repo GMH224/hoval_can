@@ -13,6 +13,7 @@ and that a half-open socket forces a reconnect instead of freezing.
 """
 import asyncio
 import os
+import logging
 import struct
 import sys
 import time
@@ -1242,6 +1243,7 @@ def test_v051_regime_heater():
     co = _co()
     for dp, v in ((SP, 62.0), (DHW, 55.0), (WW, 8), (OP, 1), (TG, 30.0), (MOD, 30.0)):
         co._data[dp] = v
+    co._set_connected(True)          # v0.5.3: restored values fresh in the grace window
     expect("restart, boost + SH running -> heater ON", co.electric_heater_on is True)
     co._update_dp(TG, 30.5)          # live frame runs the latch update
     expect("SH running does not count as tank phase", co._dhw_compressor_ran is False)
@@ -1251,6 +1253,7 @@ def test_v051_regime_heater():
     co = _co()
     for dp, v in ((SP, 62.0), (DHW, 50.5), (WW, 8), (OP, 1), (TG, 58.0)):
         co._data[dp] = v
+    co._set_connected(True)
     co._update_dp(TG, 58.0)
     expect("restart in compressor phase -> no heater", co.electric_heater_on is False)
     co._update_dp(OP, 0)
@@ -1333,6 +1336,7 @@ def test_v052_stuck_opmsg_and_load():
     #    not switch the compressor on; the next live 0 starts the guard
     co = mk()
     co._data[OP] = 0                                   # seeded like a restore
+    co._set_connected(True)                            # restart: connect
     at(co, 0, MOD, 30.0)
     expect("restored opmsg 0 + first modulation -> off (no live reference)", co.heat_pump_active is False)
     at(co, 50, OP, 0)                                  # first live frame
@@ -1342,9 +1346,10 @@ def test_v052_stuck_opmsg_and_load():
     expect("restart: stuck opmsg still recovered after the guard", co.heat_pump_active is True)
 
     # -- reconnect clears the evidence (cached frames after reconnect)
-    co._set_connected(True); co._set_connected(False)
+    co._set_connected(False)
     expect("disconnect clears override evidence", co.heat_pump_active is False
            and co._opmsg_off_at is None and co._mod_running_at is None)
+    co._set_connected(True)                            # reconnect
     at(co, 10, MOD, 40.0)
     expect("after reconnect: modulation before any live opmsg -> off", co.heat_pump_active is False)
 
@@ -1360,6 +1365,159 @@ def test_v052_stuck_opmsg_and_load():
     hi = const.model_elec_kw(70, 38.0, 16.5)
     expect(f"70 % / 38 C ~2.8-3.0 kW (metered 2.80 at 60-80 %): {hi:.2f}", 2.6 < hi < 3.1)
     expect("load constant as fitted", abs(k - 0.70) < 1e-9)
+
+
+def test_v053_freshness():
+    """v0.5.3: freshness-based on/off, run-start modulation prior, 30/34."""
+    print("== v0.5.3 freshness, fallback, prior, parser ==")
+    OP, WW, TG, MOD = const.DP_OPMSG, const.DP_STATUS_WW, const.DP_HEAT_GEN, const.DP_MODULATION
+    FR, MF = const.OPMSG_FRESH_S, const.MODULATION_FRESH_S
+
+    class Clock:
+        t = 5000.0
+    def mk():
+        co = _co()
+        co._now = lambda: Clock.t
+        return co
+    def at(co, dt, dp, v):
+        Clock.t += dt
+        co._update_dp(dp, v)
+    def run_polls(co, minutes, op=None, tg=33.0):
+        """75-s polls of T_gen (and 20053 if op is not None)."""
+        for _ in range(int(minutes * 60 / 75)):
+            at(co, 75, TG, tg)
+            if op is not None:
+                co._update_dp(OP, op)
+
+    # -- field case: setpoint change in the app, gateway stops polling 20053
+    co = mk()
+    at(co, 0, WW, 0); at(co, 0, OP, 1); at(co, 0, MOD, 30.0)
+    run_polls(co, 30, op=1, tg=38.0)
+    expect("normal run, 20053 fresh -> on", co.heat_pump_active is True
+           and co.onoff_source == "operating_message")
+    at(co, 60, OP, 0)                                   # normal stop (live)
+    run_polls(co, 5, op=0, tg=36.0)
+    expect("normal stop, 20053 fresh -> off", co.heat_pump_active is False)
+    # from here on 20053 is no longer polled (last value 0 stays in memory)
+    run_polls(co, 10, op=None, tg=34.0)
+    at(co, 60, MOD, 0.0)                                # stop poll
+    expect("20053 silent + modulation 0 -> off", co.heat_pump_active is False
+           and co.onoff_source == "modulation")
+    run_polls(co, 20, op=None, tg=33.0)
+    at(co, 0, MOD, 39.0)                                # restart, first poll
+    expect("20053 silent (0) + fresh modulation 39 -> ON", co.heat_pump_active is True)
+    expect("source = modulation", co.onoff_source == "modulation")
+    expect("opmsg_overridden flag on", co.opmsg_overridden is True)
+    expect(f"power counted ({co.heat_pump_total_kw:.2f} kW)", co.heat_pump_total_kw > 1.0)
+    for _ in range(12):                                 # 3 h, polls every 15 min
+        run_polls(co, 15, op=None, tg=38.0)
+        at(co, 0, MOD, 50.0)
+    expect("hours later, still on (fresh modulation polls)", co.heat_pump_active is True)
+    at(co, 600, MOD, 0.0)
+    expect("modulation 0 -> off", co.heat_pump_active is False)
+
+    # -- 20053 frozen at 1 while the compressor stopped -> no phantom run
+    co = mk()
+    at(co, 0, OP, 1); at(co, 0, MOD, 35.0)
+    run_polls(co, FR / 60 + 2, op=None)                 # 20053 goes silent at 1
+    expect("frozen 1 + fresh modulation 35 -> on", co.heat_pump_active is True)
+    at(co, 60, MOD, 0.0)
+    expect("frozen 1 + modulation 0 -> OFF", co.heat_pump_active is False)
+
+    # -- nothing fresh -> off
+    co = mk()
+    at(co, 0, OP, 1); at(co, 0, MOD, 35.0)
+    Clock.t += MF + 60
+    expect("20053 and modulation both stale -> off", co.heat_pump_active is False
+           and co.onoff_source == "stale")
+
+    # -- 20053 fresh: v0.5.2 behaviour unchanged (stale modulation after stop)
+    co = mk()
+    at(co, 0, OP, 1); at(co, 0, MOD, 45.0); at(co, 600, OP, 0); at(co, 30, MOD, 30.0)
+    expect("fresh 0 + modulation 30 s after stop -> off", co.heat_pump_active is False)
+
+    # -- startup grace: restored 20053 counts until a live frame is due
+    co = mk()
+    co._data[OP] = 1; co._data[MOD] = 40.0; co._data[TG] = 33.0
+    co._set_connected(True)
+    expect("restart: restored 20053=1 within grace -> on", co.heat_pump_active is True)
+    Clock.t += FR + 1
+    expect("restart: no live 20053 after grace, restored modulation not evidence -> off",
+           co.heat_pump_active is False)
+    at(co, 0, MOD, 40.0)
+    expect("restart: live modulation 40 -> on", co.heat_pump_active is True)
+
+    # -- disconnect: nothing is fresh any more
+    co._set_connected(False)
+    expect("disconnect clears receive times", not co._rx_at and co._connected_at is None)
+
+    # -- warning when 20053 goes silent, info when back
+    co = mk()
+    at(co, 0, OP, 0)
+    recs = []
+    class H(logging.Handler):
+        def emit(self, r): recs.append(r)
+    h = H(); C._LOGGER.addHandler(h); lvl = C._LOGGER.level; C._LOGGER.setLevel(logging.INFO)
+    try:
+        run_polls(co, const.OPMSG_STALE_WARN_S / 60 + 3, op=None)
+        warn = [r for r in recs if r.levelno == logging.WARNING and "20053" in r.getMessage()]
+        expect("stale 20053 -> one warning", len(warn) == 1)
+        run_polls(co, 5, op=None)
+        warn = [r for r in recs if r.levelno == logging.WARNING and "20053" in r.getMessage()]
+        expect("warning not repeated", len(warn) == 1)
+        at(co, 0, OP, 0); at(co, 1, TG, 33.0)
+        info = [r for r in recs if r.levelno == logging.INFO and "received again" in r.getMessage()]
+        expect("20053 back -> info", len(info) == 1)
+    finally:
+        C._LOGGER.removeHandler(h); C._LOGGER.setLevel(lvl)
+
+    # -- modulation prior at run start (space heating)
+    co = mk()
+    at(co, 0, WW, 0); at(co, 0, TG, 31.0); at(co, 0, OP, 0); at(co, 0, MOD, 0.0)
+    at(co, 60, OP, 1)                                   # run 1 starts
+    base = co.heat_pump_total_kw
+    at(co, 300, MOD, 45.0)                              # first poll in run 1
+    expect("first poll recorded as prior", co._sh_mod_prior == 45.0)
+    at(co, 600, MOD, 32.0)
+    expect("later polls do not move the prior", co._sh_mod_prior == 45.0)
+    at(co, 600, OP, 0); at(co, 400, MOD, 0.0)           # stop
+    at(co, 900, OP, 1)                                  # run 2, modulation stale (0)
+    p2 = co.heat_pump_total_kw
+    expect(f"run start uses prior 45 % ({p2:.2f} > {base:.2f} kW at 30 %)", p2 > base + 0.3)
+    at(co, 300, MOD, 33.0)
+    expect("first poll of run 2 replaces the prior in the model",
+           abs(co.heat_pump_total_kw - const.model_elec_kw(33.0, 31.0, co.source_temp_c)) < 1e-6)
+    expect("... and becomes the next prior", co._sh_mod_prior == 33.0)
+    # DHW run does not set the prior
+    at(co, 600, OP, 0); at(co, 60, MOD, 0.0); at(co, 60, TG, 50.0); at(co, 0, WW, 8)
+    at(co, 60, OP, 1); at(co, 300, MOD, 70.0)
+    expect("DHW run leaves the SH prior alone", co._sh_mod_prior == 33.0)
+    # unknown run start (restart mid-run) -> stored modulation
+    co2 = mk()
+    co2._data[OP] = 1; co2._data[MOD] = 36.0; co2._data[TG] = 33.0; co2._data[WW] = 0
+    co2._set_connected(True); co2._sh_mod_prior = 60.0
+    at(co2, 0, TG, 33.0)
+    expect("restart mid-run: stored modulation, not prior",
+           abs(co2.heat_pump_total_kw - const.model_elec_kw(36.0, 33.0, co2.source_temp_c)) < 1e-6)
+
+    # -- parser: DpId 30/34 from group 60/254 (a 'schedule' group) now decode
+    co = _co()
+    g = (60 << 8) | 254
+    co._consume_frames(_frame(BE, g, 30, b"\x00") + _frame(BE, g, 34, b"\x02"))
+    expect("DpId 30 from 60/254 decoded", co._data.get(30) == 0)
+    expect("DpId 34 from 60/254 decoded", co._data.get(34) == 2)
+    co._consume_frames(_frame(BE, g, 2051, b"\x05"))
+    expect("other DpIds in 60/254 still dropped", 2051 not in co._data)
+    co._consume_frames(_frame(BE, 100, 30, b"\x07"))
+    expect("DpId 30 from another group dropped (source filter)", co._data.get(30) == 0)
+
+    # -- diagnostics expose the evidence
+    co = mk()
+    at(co, 0, OP, 1)
+    d = co.diagnostics_snapshot()["derived"]
+    expect("diagnostics: onoff_source", d.get("onoff_source") == "operating_message")
+    expect("diagnostics: input ages", str(OP) in d.get("input_age_s", {})
+           and d["input_age_s"][str(OP)] == 0.0)
 
 
 def main():
@@ -1380,6 +1538,7 @@ def main():
     test_v050_model()
     test_v051_regime_heater()
     test_v052_stuck_opmsg_and_load()
+    test_v053_freshness()
     print()
     print("RESULT:", "ALL PASS" if not _fails else f"{len(_fails)} FAIL: {_fails}")
     sys.exit(1 if _fails else 0)
