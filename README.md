@@ -434,6 +434,27 @@ Live CAN data always overwrites a restored value the moment it arrives. A corrup
 
 ## Changelog
 
+### v0.5.4 — Live compressor modulation (DpId 30)
+
+Entity IDs, units, options and the model parameters unchanged.
+
+- **On/off and modulation from DpId 30.** "Heat Pump Power" (DpId 30) is the
+  live compressor modulation, polled every few seconds; it matched every
+  polled modulation within ±2 % and the meter's start/stop steps. Since the
+  gateway stopped polling the operating message, v0.5.3 followed the
+  compressor ~9 min late at start and stop and used modulation up to 30 min
+  old. v0.5.4 uses DpId 30 while fresh (≤ 5 min): wrong on/off minutes in a
+  10-day replay 846 → 124 (rest is replay grid alignment), run-to-run error
+  spread −17 … +17 % → −10 … +3 %. Falls back to the v0.5.3 logic if DpId 30
+  goes silent.
+- Cold space-heating runs with a generator above 44 °C no longer use the
+  hot-water modulation curve when the live value is available.
+- New diagnostic `model_modulation`; `onoff_source` can read
+  `heat_pump_power`. The stale-operating-message warning is suppressed while
+  DpId 30 is fresh.
+- Known: the model reads ~6 % low in cold weather (colder brine than the
+  configured 16.5 °C) — recalibration with measured brine temperatures.
+
 ### v0.5.3 — On/off from fresh evidence only (silent datapoints)
 
 Fixes the "0 kW while the compressor runs" seen with v0.5.1 and v0.5.2. Entity

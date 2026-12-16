@@ -177,6 +177,8 @@ DP_WEZ_CYCLES      = 2080    # WEZ Switch Cycles     U32 counter   ← health in
 DP_HEATING_PROGRAM = 502     # Active Heating Program STR          ← health gate
 
 DP_OPMSG           = 20053   # WEZ operating message U8 (1 = compressor running)
+DP_HP_POWER        = 30      # Heat Pump Power U8 % (60/254) = live compressor
+                             # modulation, polled every few seconds (v0.5.4)
                              # polled by the gateway every ~75 s ← v0.5.0 on/off source
 
 DHW_STATUS_CHARGING = 8
@@ -264,6 +266,12 @@ OPMSG_OVERRIDE_GUARD_S: float = 180.0
 OPMSG_FRESH_S: float = 300.0        # s — 20053 older than this is not trusted
 MODULATION_FRESH_S: float = 1200.0  # s — fallback on/off from 20052 within this
 OPMSG_STALE_WARN_S: float = 600.0   # s — log a warning once per stale episode
+# v0.5.4: DpId 30 ("Heat Pump Power", group 60/254) is the live compressor
+# modulation: within ±2 % of every 20052 poll (98 % of 389), its 0↔>0 edges
+# coincide with the metered start/stop steps, polled every few seconds in the
+# field. Primary on/off AND modulation source while fresh; the v0.5.3 chain
+# (20053 → 20052) is the fallback.
+HP_POWER_FRESH_S: float = 300.0     # s — DpId 30 older than this is not trusted
 HEATER_LATCH_FALLBACK_DHW: float = 50.0   # °C — restart mid-charge: tank this
                                           # warm ⇒ compressor phase already done
 
@@ -707,7 +715,7 @@ PERSISTENT_DPIDS: frozenset[int] = frozenset({
 # energy sensors re-sample on any of them (plus heater/cooling signals).
 MODEL_INPUT_DPIDS: tuple[int, ...] = (
     DP_OPMSG, DP_STATUS_WW, DP_HEAT_GEN, DP_MODULATION, DP_DHW_ACTUAL,
-    DP_DHW_SETPOINT,
+    DP_DHW_SETPOINT, DP_HP_POWER,
 )
 
 # ── Coordinator-level persistent storage (HA Store helper) ─────────────────

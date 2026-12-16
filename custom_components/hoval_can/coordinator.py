@@ -41,6 +41,7 @@ from .const import (
     DP_OPMSG, MODEL_INPUT_DPIDS, SH_VALIDATED_MAX_MODULATION,
     DHW_MODULATION_CURVE, MODEL_MIN_MODULATION, DHW_REGIME_MIN_TGEN,
     OPMSG_OVERRIDE_GUARD_S, OPMSG_FRESH_S, MODULATION_FRESH_S, OPMSG_STALE_WARN_S,
+    DP_HP_POWER, HP_POWER_FRESH_S,
     HEATER_BOOST_MIN_SETPOINT, HEATER_LATCH_FALLBACK_DHW,
     interp_curve, model_elec_kw,
     PERSISTENT_DPIDS, PERSIST_SAVE_DELAY_S, STORAGE_VERSION,
@@ -297,7 +298,12 @@ class HovalCANCoordinator:
         polling it (seen after a setpoint change in the vendor app): its last
         value then stays in memory for hours. Stale 20053 → on/off from the
         modulation (20052) while that is fresh; nothing fresh → off.
-        None until either datapoint has been seen."""
+        v0.5.4: DpId 30 (live compressor modulation, polled every few
+        seconds) decides first while fresh; the chain above is the fallback.
+        None until any of the datapoints has been seen."""
+        hp = self._hp_power_fresh_value
+        if hp is not None:
+            return hp > COMPRESSOR_RUNNING_MODULATION
         op = self._data.get(DP_OPMSG)
         if op is not None and self.opmsg_fresh:
             if int(op) == 1:
@@ -306,14 +312,25 @@ class HovalCANCoordinator:
         m = self._data.get(DP_MODULATION)
         if m is not None and self._fresh(DP_MODULATION, MODULATION_FRESH_S):
             return float(m) > COMPRESSOR_RUNNING_MODULATION
-        if op is None and m is None:
+        if op is None and m is None and DP_HP_POWER not in self._data:
             return None
         return False
 
     @property
+    def _hp_power_fresh_value(self) -> float | None:
+        """v0.5.4: DpId 30 if received within HP_POWER_FRESH_S, else None.
+        Not restored at startup (not persistent), so no grace window."""
+        v = self._data.get(DP_HP_POWER)
+        if v is None or not self._fresh(DP_HP_POWER, HP_POWER_FRESH_S):
+            return None
+        return float(v)
+
+    @property
     def onoff_source(self) -> str:
         """v0.5.3: which evidence decides compressor on/off right now
-        (diagnostics / sensor attribute)."""
+        (diagnostics / sensor attribute). v0.5.4: 'heat_pump_power' first."""
+        if self._hp_power_fresh_value is not None:
+            return "heat_pump_power"
         op = self._data.get(DP_OPMSG)
         if op is not None and self.opmsg_fresh:
             if int(op) != 1 and self._modulation_overrides_opmsg:
@@ -322,7 +339,7 @@ class HovalCANCoordinator:
         m = self._data.get(DP_MODULATION)
         if m is not None and self._fresh(DP_MODULATION, MODULATION_FRESH_S):
             return "modulation"
-        if op is None and m is None:
+        if op is None and m is None and DP_HP_POWER not in self._data:
             return "none"
         return "stale"
 
@@ -397,13 +414,29 @@ class HovalCANCoordinator:
         if not active:
             return 0.0
         t_gen_raw = self._data.get(DP_HEAT_GEN)
+        live = self._hp_power_fresh_value          # v0.5.4: real modulation
         if self.compressor_on_dhw:      # v0.5.1: regime, not status alone
             t_gen = float(t_gen_raw) if t_gen_raw is not None else 50.0
-            mod = interp_curve(t_gen, DHW_MODULATION_CURVE)
+            mod = live if live is not None else interp_curve(t_gen, DHW_MODULATION_CURVE)
         else:
             t_gen = float(t_gen_raw) if t_gen_raw is not None else 30.0
-            mod = self._sh_modulation()
+            mod = live if live is not None else self._sh_modulation()
         return model_elec_kw(mod, t_gen, self.source_temp_c)
+
+    @property
+    def model_modulation(self) -> float | None:
+        """v0.5.4: modulation the model uses right now (diagnostics); None
+        while the compressor is off or on/off is unknown."""
+        if not self.heat_pump_active:
+            return None
+        live = self._hp_power_fresh_value
+        if live is not None:
+            return live
+        if self.compressor_on_dhw:
+            t_gen_raw = self._data.get(DP_HEAT_GEN)
+            t_gen = float(t_gen_raw) if t_gen_raw is not None else 50.0
+            return interp_curve(t_gen, DHW_MODULATION_CURVE)
+        return self._sh_modulation()
 
     def _sh_modulation(self) -> float:
         """Space-heating modulation for the model (v0.5.3).
@@ -628,6 +661,7 @@ class HovalCANCoordinator:
                 "compressor_on_dhw": self.compressor_on_dhw,
                 "opmsg_overridden": self.opmsg_overridden,
                 "onoff_source": self.onoff_source,
+                "model_modulation": self.model_modulation,
                 "sh_modulation_prior": self._sh_mod_prior,
                 "input_age_s": {
                     str(d): (round(self._now() - self._rx_at[d], 1)
@@ -1106,13 +1140,15 @@ class HovalCANCoordinator:
         if DP_OPMSG in self._data or DP_OPMSG in self._rx_at:
             rx = self._rx_at.get(DP_OPMSG)
             ref = rx if rx is not None else self._connected_at
-            if ref is not None and self._now() - ref > OPMSG_STALE_WARN_S:
+            if (ref is not None and self._now() - ref > OPMSG_STALE_WARN_S
+                    and self._hp_power_fresh_value is None):   # v0.5.4
                 if not self._opmsg_stale_warned:
                     self._opmsg_stale_warned = True
                     _LOGGER.warning(
                         "Hoval CAN: operating message (DpId 20053) not received "
-                        "for %.0f min — the gateway stopped polling it; "
-                        "compressor on/off now follows the modulation (20052).",
+                        "for %.0f min and DpId 30 is not fresh either — the "
+                        "gateway stopped polling them; compressor on/off now "
+                        "follows the modulation (20052).",
                         (self._now() - ref) / 60.0)
             elif self._opmsg_stale_warned and rx is not None:
                 self._opmsg_stale_warned = False

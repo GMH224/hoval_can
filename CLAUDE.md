@@ -1,6 +1,6 @@
 # CLAUDE.md — Hoval CAN Integration Developer Context
 
-Version 0.5.3. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
+Version 0.5.4. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
 Minimum Home Assistant: 2025.12. Baseline validated against HA 2026.9.
 Read-only. TCP port 3113, proprietary CAN-BUS stream.
 Reference installation: Hoval UltraSource T comfort (13), B0/W35 13.3 kW,
@@ -9,10 +9,20 @@ household-specific facts live in CONFIDENTIAL.md — never committed (.gitignore
 
 ---
 
-## v0.5.0–0.5.3 electrical model (supersedes "Dynamic COP" for all energy values)
+## v0.5.0–0.5.4 electrical model (supersedes "Dynamic COP" for all energy values)
 
 Calibrated against a reference electricity meter; see README changelog v0.5.0
 and CONFIDENTIAL.md (data sources, entity names, dates).
+- v0.5.4: DpId 30 (`DP_HP_POWER`, "Heat Pump Power", group 60/254) = LIVE
+  compressor modulation, polled every few seconds. Fresh (≤ `HP_POWER_FRESH_S`
+  300 s) → primary on/off (> 1 %) AND model modulation (SH and DHW regime);
+  `onoff_source` = `heat_pump_power`, diagnostic `model_modulation`. Not
+  persistent. Else the v0.5.3 chain below. Field poll set since the app
+  setpoint change: 20053 never, T_gen and 20052 every 15–30 min.
+- Model (incl. pumps!) reads ~6 % low in cold weather, worse at higher T_gen
+  (brine colder than 16.5 °C). Refit waits for measured brine. NOTE:
+  `model_elec_kw` already INCLUDES the pumps — never add 80 W on top in
+  analyses (an analysis step did once).
 - On/off (v0.5.3, `heat_pump_active`): ONLY FRESH EVIDENCE. `_rx_at[dp]` = receive
   time of every frame (changed or not; clock `_now`, cleared on disconnect).
   20053 fresh (≤ `OPMSG_FRESH_S` 300 s; restored value gets that grace after
@@ -418,7 +428,7 @@ strings.json / translations/en.json   Options UI (7 fields as of v0.3.1)
 
 ## Tests
 `python3 tests/run_all.py` runs all five suites (one subprocess each, since
-every suite installs its own `sys.modules` HA stubs). 427 checks (v0.5.3), exit 0 == pass.
+every suite installs its own `sys.modules` HA stubs). 449 checks (v0.5.4), exit 0 == pass.
 Individually: `test_protocol`, `test_health`, `test_thread_safety`,
 `test_config_flow`, `test_lifecycle`. All standalone (stub HA, including a
 functional in-memory `Store` stub); only `voluptuous` is required, for the

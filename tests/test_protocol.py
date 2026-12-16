@@ -1520,6 +1520,108 @@ def test_v053_freshness():
            and d["input_age_s"][str(OP)] == 0.0)
 
 
+def test_v054_hp_power():
+    """v0.5.4: DpId 30 (live modulation) as primary on/off and modulation."""
+    print("== v0.5.4 DpId 30 primary on/off + modulation ==")
+    OP, WW, TG, MOD, HP = (const.DP_OPMSG, const.DP_STATUS_WW, const.DP_HEAT_GEN,
+                           const.DP_MODULATION, const.DP_HP_POWER)
+    FR = const.HP_POWER_FRESH_S
+
+    class Clock:
+        t = 9000.0
+    def mk():
+        co = _co()
+        co._now = lambda: Clock.t
+        return co
+    def at(co, dt, dp, v):
+        Clock.t += dt
+        co._update_dp(dp, v)
+
+    expect("DpId 30 is a model input", HP in const.MODEL_INPUT_DPIDS)
+
+    # -- field situation: 20053 never arrives, 20052 every 15-30 min
+    co = mk()
+    co._data[OP] = 0; co._set_connected(True)       # restored 0, never live
+    at(co, 0, WW, 0); at(co, 0, TG, 33.0); at(co, 0, MOD, 0.0); at(co, 0, HP, 0)
+    expect("DpId 30 = 0 -> off", co.heat_pump_active is False
+           and co.onoff_source == "heat_pump_power")
+    at(co, 60, HP, 42)                               # start, modulation still 0
+    expect("DpId 30 = 42 -> ON at once (20052 still 0)", co.heat_pump_active is True)
+    expect("model uses 42 %", co.model_modulation == 42.0)
+    expect("power from 42 %", abs(co.heat_pump_total_kw
+           - const.model_elec_kw(42.0, 33.0, co.source_temp_c)) < 1e-9)
+    at(co, 600, HP, 50); at(co, 5, MOD, 44.0)        # stale 20052 lags
+    expect("live 50 % wins over polled 44 %", co.model_modulation == 50.0)
+    at(co, 1500, HP, 33)                             # 25 min without 20052 poll
+    expect("mid-run, 20052 stale: still on via DpId 30", co.heat_pump_active is True)
+    at(co, 60, HP, 0)                                # stop
+    expect("DpId 30 = 0 -> OFF at once (20052 still 44)", co.heat_pump_active is False)
+    expect("no model modulation while off", co.model_modulation is None)
+
+    # -- DHW regime (T_gen >= 44): real modulation instead of the curve
+    co = mk()
+    at(co, 0, WW, 0); at(co, 0, TG, 46.0); at(co, 0, HP, 84)
+    expect("T_gen >= 44 still counts as DHW regime", co.compressor_on_dhw is True)
+    expect("DHW regime uses live 84 %, not the curve", co.model_modulation == 84.0)
+    expect("power at 84 %", abs(co.heat_pump_total_kw
+           - const.model_elec_kw(84.0, 46.0, co.source_temp_c)) < 1e-9)
+
+    # -- DpId 30 goes stale -> v0.5.3 chain unchanged
+    co = mk()
+    at(co, 0, OP, 1); at(co, 0, MOD, 35.0); at(co, 0, HP, 35)
+    Clock.t += FR + 1
+    at(co, 0, OP, 1)
+    expect("DpId 30 stale -> source operating_message", co.onoff_source == "operating_message"
+           and co.heat_pump_active is True)
+    at(co, 0, OP, 0)
+    expect("DpId 30 stale -> 20053 = 0 decides off", co.heat_pump_active is False)
+    expect("stale DpId 30 not used as modulation",
+           co._hp_power_fresh_value is None)
+    at(co, 1, HP, 0)
+    expect("DpId 30 back -> source heat_pump_power", co.onoff_source == "heat_pump_power")
+
+    # -- DpId 30 = 1 counts as off (same threshold as 20052)
+    co = mk()
+    at(co, 0, HP, 1)
+    expect("DpId 30 = 1 -> off", co.heat_pump_active is False)
+
+    # -- disconnect: DpId 30 no longer fresh
+    co = mk()
+    at(co, 0, HP, 40); co._set_connected(True); co._set_connected(False)
+    expect("disconnect: DpId 30 not fresh", co._hp_power_fresh_value is None)
+
+    # -- no 20053/20052 ever, only DpId 30 seen
+    co = mk()
+    at(co, 0, HP, 0)
+    expect("only DpId 30 seen -> known (off), not None", co.heat_pump_active is False)
+
+    # -- no stale-20053 warning while DpId 30 is fresh
+    co = mk()
+    at(co, 0, OP, 0)
+    recs = []
+    class H(logging.Handler):
+        def emit(self, r): recs.append(r)
+    h = H(); C._LOGGER.addHandler(h)
+    try:
+        for _ in range(int(const.OPMSG_STALE_WARN_S / 60) + 5):
+            at(co, 60, HP, 30)
+        expect("20053 silent but DpId 30 fresh -> no warning",
+               not [r for r in recs if r.levelno == logging.WARNING])
+        Clock.t += FR + 60
+        at(co, 0, TG, 33.0)
+        expect("both silent -> one warning",
+               len([r for r in recs if r.levelno == logging.WARNING]) == 1)
+    finally:
+        C._LOGGER.removeHandler(h)
+
+    # -- diagnostics
+    co = mk()
+    at(co, 0, TG, 35.0); at(co, 0, HP, 55)
+    d = co.diagnostics_snapshot()["derived"]
+    expect("diagnostics: source + modulation", d["onoff_source"] == "heat_pump_power"
+           and d["model_modulation"] == 55.0 and d["input_age_s"]["30"] == 0.0)
+
+
 def main():
     test_cop()
     test_decode()
@@ -1539,6 +1641,7 @@ def main():
     test_v051_regime_heater()
     test_v052_stuck_opmsg_and_load()
     test_v053_freshness()
+    test_v054_hp_power()
     print()
     print("RESULT:", "ALL PASS" if not _fails else f"{len(_fails)} FAIL: {_fails}")
     sys.exit(1 if _fails else 0)
