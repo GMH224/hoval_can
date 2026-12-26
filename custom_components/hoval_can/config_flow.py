@@ -12,6 +12,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import callback
+from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
 
 from .const import (
     CONF_HEATER_POWER, DEFAULT_HEATER_POWER_KW,
@@ -19,8 +20,7 @@ from .const import (
     COOLING_POWER_MAX, COOLING_POWER_MIN,
     CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C,
     SOURCE_TEMP_MAX, SOURCE_TEMP_MIN,
-    CONF_APPROACH_K, DEFAULT_APPROACH_K_C,
-    APPROACH_K_MAX, APPROACH_K_MIN,
+    CONF_BRINE_ENTITY,
     CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W,
     BRINE_PUMP_POWER_MAX, BRINE_PUMP_POWER_MIN,
     CONF_HEATING_PUMP_POWER, DEFAULT_HEATING_PUMP_POWER_W,
@@ -94,12 +94,8 @@ class HovalCANConfigFlow(ConfigFlow, domain=DOMAIN):
 
 class HovalCANOptionsFlow(OptionsFlowWithReload):
     """Options: electric heater rated power, passive-cooling pump power,
-    ground-loop source temperature, COP approach temperature k (v0.3.1),
+    model source temperature, optional brine inlet sensor (v0.5.5),
     brine/heating pump power, and standby power.
-
-    COP is calculated automatically from live sensor data — only the source
-    (ground-loop) temperature it needs is configurable here, since no CAN
-    datapoint reports it on this installation.
 
     Subclasses OptionsFlowWithReload: Home Assistant reloads the entry
     itself once the options change, so the integration must not also register
@@ -123,9 +119,7 @@ class HovalCANOptionsFlow(OptionsFlowWithReload):
         current_source_temp = float(
             opts.get(CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C)
         )
-        current_approach_k = float(
-            opts.get(CONF_APPROACH_K, DEFAULT_APPROACH_K_C)
-        )
+        current_brine_entity = opts.get(CONF_BRINE_ENTITY)
         current_brine_pump = float(
             opts.get(CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W)
         )
@@ -150,9 +144,14 @@ class HovalCANOptionsFlow(OptionsFlowWithReload):
                 vol.Coerce(float),
                 vol.Range(min=SOURCE_TEMP_MIN, max=SOURCE_TEMP_MAX),
             ),
-            vol.Required(CONF_APPROACH_K, default=current_approach_k): vol.All(
-                vol.Coerce(float),
-                vol.Range(min=APPROACH_K_MIN, max=APPROACH_K_MAX),
+            # suggested_value, not default: a default would come back when the
+            # field is cleared, so the sensor could never be removed again.
+            vol.Optional(
+                CONF_BRINE_ENTITY,
+                description=({"suggested_value": current_brine_entity}
+                             if current_brine_entity else None),
+            ): EntitySelector(
+                EntitySelectorConfig(domain="sensor", device_class="temperature")
             ),
             vol.Required(CONF_BRINE_PUMP_POWER, default=current_brine_pump): vol.All(
                 vol.Coerce(float),

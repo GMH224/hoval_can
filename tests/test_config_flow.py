@@ -135,7 +135,7 @@ def test_manifest() -> None:
     print("Manifest:")
     import json
     m = json.load(open(os.path.join(COMPONENT, "manifest.json"), encoding="utf-8"))
-    check("version is 0.5.4", m.get("version") == "0.5.4", m.get("version"))
+    check("version is 0.5.5", m.get("version") == "0.5.5", m.get("version"))
     check("integration_type is declared", m.get("integration_type") == "device",
           m.get("integration_type"))
     keys = list(m)
@@ -175,6 +175,19 @@ def _install_stubs():
             setattr(m, k, v)
         sys.modules[name] = m
         return m
+
+    # v0.5.5: selector used by the options form
+    class _EntitySelector:
+        def __init__(self, config):
+            self.config = config
+
+        def __call__(self, value):
+            if not isinstance(value, str) or "." not in value:
+                raise ValueError("not an entity id")
+            return value
+
+    _mod("homeassistant.helpers.selector",
+         EntitySelector=_EntitySelector, EntitySelectorConfig=dict)
 
     class ConfigFlowResult(dict):
         pass
@@ -324,6 +337,7 @@ def test_flow_functional() -> None:
 
 def test_options_flow_functional() -> None:
     print("Options flow behaviour:")
+    import voluptuous as vol
     cfmod = _load_config_flow()
     from hoval_can import const
 
@@ -338,7 +352,8 @@ def test_options_flow_functional() -> None:
 
     schema = form["data_schema"]
     defaults = {
-        str(k.schema): k.default() for k in schema.schema if hasattr(k, "default")
+        str(k.schema): (None if isinstance(k.default, vol.Undefined) else k.default())
+        for k in schema.schema
     }
     check("stored heater power is pre-filled",
           defaults.get(const.CONF_HEATER_POWER) == 6.0,
@@ -353,13 +368,44 @@ def test_options_flow_functional() -> None:
     # All seven options must be present so saving one cannot drop the others.
     expected = {
         const.CONF_HEATER_POWER, const.CONF_COOLING_POWER,
-        const.CONF_SOURCE_TEMP, const.CONF_APPROACH_K,
+        const.CONF_SOURCE_TEMP, const.CONF_BRINE_ENTITY,
         const.CONF_BRINE_PUMP_POWER, const.CONF_HEATING_PUMP_POWER,
         const.CONF_STANDBY_POWER,
     }
     check("all seven options are in the schema",
           set(defaults) == expected,
           f"missing={expected - set(defaults)} extra={set(defaults) - expected}")
+
+    # v0.5.5: optional brine sensor — clearable, so no default, only a suggestion
+    def brine_marker(options):
+        class _E:
+            pass
+        _E.options = options
+        fl = cfmod.HovalCANOptionsFlow(); fl.config_entry = _E()
+        sch = asyncio.run(fl.async_step_init(None))["data_schema"]
+        return sch, next(k for k in sch.schema if str(k.schema) == const.CONF_BRINE_ENTITY)
+    sch, mk = brine_marker({})
+    check("brine sensor is optional without default",
+          isinstance(mk, vol.Optional) and isinstance(mk.default, vol.Undefined))
+    full = {str(k.schema): v for k, v in ((k, defaults[str(k.schema)]) for k in schema.schema)
+            if v is not None}
+    check("form validates with the brine field left empty",
+          const.CONF_BRINE_ENTITY not in sch(dict(full)))
+    sch, mk = brine_marker({const.CONF_BRINE_ENTITY: "sensor.a"})
+    check("stored brine sensor is suggested",
+          mk.description == {"suggested_value": "sensor.a"})
+    check("clearing the field removes the sensor",
+          const.CONF_BRINE_ENTITY not in sch(dict(full)))
+    check("selected sensor is accepted",
+          sch({**full, const.CONF_BRINE_ENTITY: "sensor.b"})[const.CONF_BRINE_ENTITY] == "sensor.b")
+    sel = sch.schema[mk]
+    check("selector offers temperature sensors only",
+          sel.config == {"domain": "sensor", "device_class": "temperature"})
+    import json as _json
+    for fn in ("strings.json", os.path.join("translations", "en.json")):
+        o = _json.load(open(os.path.join(COMPONENT, fn), encoding="utf-8"))["options"]["step"]["init"]
+        check(f"{fn}: label and help for exactly the form fields",
+              set(o["data"]) == expected == set(o["data_description"]))
 
     submitted = {k: 1.0 for k in expected}
     res = asyncio.run(flow.async_step_init(submitted))

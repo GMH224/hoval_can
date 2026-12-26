@@ -66,30 +66,21 @@ DEFAULT_COOLING_POWER_W: float = 100.0  # W — typical circulation-pump draw
 COOLING_POWER_MIN        = 0.0          # W
 COOLING_POWER_MAX        = 500.0        # W
 
-# Ground-source heat-source ("brine"/Sole) loop temperature. No CAN datapoint
-# reports this — the Rücklauf/Vorlauf Erdsonde gauges on this installation are
-# analog-only. Manual, seasonally-adjusted estimate; feeds the COP lift calc.
-# Default raised 12.5 → 16.5 °C in v0.3.1: measured on the analog gauge during
-# an active DHW charge (reference installation: deep borehole, summer passive-cooling
-# recharge — expected winter value ~15 °C, so the annual swing is small).
+# Source temperature ANCHOR of the electrical model. Fitted together with
+# MODEL_ETA / MODEL_APPROACH_K, so it is a tuning value, not a thermometer
+# reading: entering the real brine temperature makes the power read too high.
+# A measured brine temperature goes into CONF_BRINE_ENTITY (v0.5.5). Also used
+# by the health index (constant on purpose, keeps its baseline comparable).
 CONF_SOURCE_TEMP             = "source_temp_c"
 DEFAULT_SOURCE_TEMP_C: float = 16.5     # °C
 SOURCE_TEMP_MIN              = -5.0     # °C
 SOURCE_TEMP_MAX              = 25.0     # °C
 
-# Heat-exchanger approach temperature ("k", v0.3.1). The compressor actually
-# works between T_evap ≈ T_source − approach and T_cond ≈ T_gen + approach, so
-# the EFFECTIVE lift never shrinks to zero even when the water-side lift does.
-# Adding k to both the reference and the actual lift (see calculate_cop)
-# preserves the calibrated anchor points exactly while removing the 1/lift
-# divergence at small lifts — which with a 16.5 °C source and floor-heating
-# flow temperatures would otherwise pin the COP at the 8.5 clamp for most of
-# the heating season. Calibrate against the DpId 23009 hardware counter:
-# each ±1 °C of k moves computed SH electricity by roughly ∓2-3 %.
-CONF_APPROACH_K            = "cop_approach_k_c"
-DEFAULT_APPROACH_K_C: float = 7.0   # °C — combined evaporator+condenser approach
-APPROACH_K_MIN             = 0.0    # °C  (0 reproduces the pre-v0.3.1 formula)
-APPROACH_K_MAX             = 15.0   # °C
+# Optional measured brine temperature (v0.5.5): any Home Assistant temperature
+# sensor on the line coming FROM the borehole. Empty = not used. It never
+# replaces CONF_SOURCE_TEMP (a model anchor, fitted together with MODEL_*), it
+# only shifts it — see the BRINE_* constants and brine_correction_k().
+CONF_BRINE_ENTITY = "brine_temp_entity"
 
 # Ground-loop (brine/source) circulation pump. Per Hoval's own spec sheet this
 # is "je eine drehzahlregulierte Hocheffizienzpumpe heizungs- bzw. soleseitig"
@@ -155,8 +146,7 @@ NULL_SENTINELS: dict[str, set] = {
 # ── Electric heater detection ──────────────────────────────────────────────
 HEATER_DETECTION_MARGIN: float = 5.0   # °C
 
-# Compressor is considered "running" above this modulation (%). Matches the
-# calculate_cop() "not running" threshold (modulation <= 1.0). Used by the
+# Compressor is considered "running" above this modulation (%). Used by the
 # electric-heater detection: under DHW priority a running compressor is itself
 # charging the tank, so the Heizstab is treated as off while modulation exceeds
 # this value. The Heizstab is only detected once the compressor has stopped.
@@ -168,9 +158,9 @@ DP_DHW_SETPOINT    = 1004    # Warmwasser-Soll       S16 dec=1 °C
 DP_STATUS_WW       = 2052    # Status WW             U8  (8 = charging)
 DP_STATUS_HC       = 2051    # Heating Circuit Status U8 (9 = passive cooling)
 DP_STATUS_HP       = 2053    # Heat Pump Status        U8
-DP_HEAT_GEN        = 7       # Wärmeerzeuger-Ist     S16 dec=1 °C  ← COP input
+DP_HEAT_GEN        = 7       # Wärmeerzeuger-Ist     S16 dec=1 °C  ← model input
 DP_THERMAL_POWER   = 29051   # Current Heating Power U32 dec=1 kW
-DP_MODULATION      = 20052   # Compressor Modulation U8  %         ← COP input
+DP_MODULATION      = 20052   # Compressor Modulation U8  %         ← model input
 DP_FLOW_TEMP       = 2       # Vorlauf-Ist           S16 dec=1 °C  ← health T_sink
 DP_WEZ_ELEC_TOTAL  = 23009   # Hardware lifetime electricity  U32 dec=3 MWh
 DP_WEZ_CYCLES      = 2080    # WEZ Switch Cycles     U32 counter   ← health input
@@ -183,6 +173,8 @@ DP_HP_POWER        = 30      # Heat Pump Power U8 % (60/254) = live compressor
 
 DHW_STATUS_CHARGING = 8
 HC_STATUS_PASSIVE_COOLING = 9   # status_heating_circuit value for passive cooling
+HC_STATUS_HEATING = 1   # v0.5.5: heating demand — circuit pump runs, also in
+                        # compressor pauses (metered step ~50 W)
 
 # ── Measured electrical model (v0.5.0) ──────────────────────────────────────
 # Calibrated against a reference electricity meter (20 s resolution),
@@ -220,7 +212,11 @@ HC_STATUS_PASSIVE_COOLING = 9   # status_heating_circuit value for passive cooli
 MODEL_Q_AT_MIN_KW: float   = 7.1     # kW_th at 30 % modulation, 16.5 °C brine
 MODEL_Q_PER_PCT_KW: float  = 0.186   # kW_th per % modulation
 MODEL_MIN_MODULATION: float = 30.0   # % — lowest value ever observed running
-MODEL_ETA: float           = 0.795   # effective Carnot fraction (fitted)
+# v0.5.5: 0.795 / 1.03. Winter check against the reference meter (~190 metered
+# runs, Sep–Dec, pumps counted once): v0.5.4 read 1–4 % low in every period and
+# at every modulation, so one common factor; a free refit of η/Δ/k_load was not
+# better on held-out periods.
+MODEL_ETA: float           = 0.772   # effective Carnot fraction (fitted)
 MODEL_APPROACH_K: float    = 22.3    # K, lumped approach (fitted, with η)
 # v0.5.2: load-dependent lift. The heat exchangers need a larger temperature
 # difference at higher heat flow, so COP falls faster with load than the
@@ -276,6 +272,50 @@ HEATER_LATCH_FALLBACK_DHW: float = 50.0   # °C — restart mid-charge: tank thi
                                           # warm ⇒ compressor phase already done
 
 
+# ── Measured brine temperature (v0.5.5, optional) ───────────────────────────
+# The model anchor (16.5 °C) is NOT the real brine temperature: η and Δ were
+# fitted together with it, and it reproduces the meter while the real running
+# brine inlet is ~11.5 °C. The measured value therefore only SHIFTS the anchor
+# by (brine − BRINE_REF_C). One-sided on purpose: brine warmer than the
+# reference (autumn, ~13 °C and more) needed no correction against the meter,
+# so only colder brine — the direction not covered by data yet — acts.
+BRINE_REF_C: float            = 11.5    # °C, running inlet at calibration
+BRINE_MAX_CORRECTION_K: float = 8.0     # K, cap on the shift
+BRINE_MIN_VALID_C: float      = -10.0   # °C, plausibility window
+BRINE_MAX_VALID_C: float      = 30.0    # °C
+# At rest the probe drifts toward room temperature; ~10 min after a start it
+# has settled (field data). Before that, and on a sensor failure, the last
+# settled value is held for up to BRINE_HOLD_S, then no correction.
+BRINE_SETTLE_S: float         = 600.0   # s of compressor running
+BRINE_STALE_S: float          = 3600.0  # s without any report → sensor frozen
+BRINE_HOLD_S: float           = 86400.0 # s a settled value stays usable
+
+# ── Heat output for the COP (v0.5.5) ────────────────────────────────────────
+# Linear fit of the unit's own reported heat output (DpId 29051, heat-pump
+# source) on ~1,200 polls Sep–Dec, 30–83 % modulation, T_gen 28–60 °C; median
+# deviation 1.6 %. Used instead of the raw value because 29051 is polled only
+# every ~15 min and keeps its last value after a stop. Independent of
+# MODEL_Q_* above, which only shapes the electrical fit.
+HEAT_AT_MIN_KW: float    = 6.27      # kW_th at 30 % and T_gen 35 °C
+HEAT_PER_PCT_KW: float   = 0.166     # kW_th per % modulation
+HEAT_PER_K_KW: float     = -0.053    # kW_th per K of T_gen
+HEAT_REF_TGEN_C: float   = 35.0
+HEAT_TGEN_RANGE_C: tuple[float, float] = (25.0, 60.0)   # fitted range, clamped
+
+
+def brine_correction_k(brine_c: float) -> float:
+    """Shift of the model source temperature for a settled brine inlet (K, ≤ 0)."""
+    return max(-BRINE_MAX_CORRECTION_K, min(0.0, float(brine_c) - BRINE_REF_C))
+
+
+def model_heat_kw(modulation: float, t_gen: float) -> float:
+    """Heat output (kW_th) for the COP. Caller guarantees a running compressor."""
+    m = max(MODEL_MIN_MODULATION, float(modulation))
+    t = max(HEAT_TGEN_RANGE_C[0], min(HEAT_TGEN_RANGE_C[1], float(t_gen)))
+    return (HEAT_AT_MIN_KW + HEAT_PER_PCT_KW * (m - MODEL_MIN_MODULATION)
+            + HEAT_PER_K_KW * (t - HEAT_REF_TGEN_C))
+
+
 def model_elec_kw(modulation: float, t_gen: float, t_brine: float) -> float:
     """Total heat-pump electrical draw (kW, incl. pumps) from the v0.5.0
     physics model. Caller guarantees the compressor is running."""
@@ -296,125 +336,6 @@ def interp_curve(x: float, curve) -> float:
     return curve[-1][1]
 
 
-# ── Dynamic COP formula ───────────────────────────────────────────────────
-# Two-regime model using live temperature lift, with an approach-temperature
-# ("k") correction and a blended regime transition (both v0.3.1).
-#
-# COP inputs:
-#   m      = compressor modulation %     (DpId 20052 → sensor.hoval_can_compressor_modulation)
-#   t      = heat generator temperature °C (DpId 7 → sensor.hoval_can_heat_generator_temperature)
-#
-# Regime selection: t ≤ 38 °C → Space Heating;  t ≥ 42 °C → DHW;
-#                   38 < t < 42 °C → linear blend of both regimes (v0.3.1 —
-#                   removes the ~16-19 % power step the hard 40 °C split
-#                   produced mid-DHW-charge).
-#
-# Lift correction (v0.3.1): COP scales with (ref_lift + k) / (lift + k),
-# where k models the combined evaporator + condenser heat-exchanger approach
-# temperatures. Adding k to numerator AND denominator preserves the calibrated
-# anchors exactly (lift = 17.5 °C SH, lift = 39.5 °C DHW) while saturating the
-# curve at small lifts instead of diverging into the clamp:
-#   Space heating reference lift : 17.5 °C  → t_gen reference = 30 °C @ src 12.5
-#   DHW reference lift            : 39.5 °C  → t_gen reference = 52 °C @ src 12.5
-# k = 0 reproduces the pre-v0.3.1 bare-lift formula bit-for-bit.
-#
-# Guard-rails:
-#   m ≤ 1  or  t ≤ t_source  →  return 0.0  (heat pump off / cold start)
-#   Final COP clamped to [COP_CLAMP_MIN, COP_CLAMP_MAX]
-
-COP_SOURCE_TEMP: float  = DEFAULT_SOURCE_TEMP_C  # °C — fallback only; kept in
-                                                 # lockstep with the option default
-COP_SH_LIFT_REF: float  = 17.5   # °C — space heating reference lift
-COP_DHW_LIFT_REF: float = 39.5   # °C — DHW reference lift
-COP_SH_MAX_TGEN: float  = 40.0   # °C — nominal regime split (blend centre)
-COP_BLEND_LOW_TGEN: float  = 38.0  # °C — pure Space Heating below this (v0.3.1)
-COP_BLEND_HIGH_TGEN: float = 42.0  # °C — pure DHW above this (v0.3.1)
-COP_CLAMP_MIN: float    = 1.0
-COP_CLAMP_MAX: float    = 8.5
-
-
-def _cop_base_sh(modulation: float) -> float:
-    """Space-heating part-load efficiency curve (calibrated)."""
-    if modulation < 12.0:
-        return 0.5833 * modulation
-    if modulation <= 22.0:
-        return 7.0
-    return 7.988 - (0.0449 * modulation)
-
-
-def _cop_base_dhw(modulation: float) -> float:
-    """DHW part-load efficiency curve (calibrated)."""
-    if modulation <= 33.0:
-        return 4.626 - (0.0417 * modulation)
-    if modulation <= 60.0:
-        return 3.679 - (0.0130 * modulation)
-    return 3.500 - (0.0100 * modulation)
-
-
-def calculate_cop(
-    modulation: float,
-    heat_gen_temp: float,
-    source_temp: float = COP_SOURCE_TEMP,
-    approach_k: float = DEFAULT_APPROACH_K_C,
-) -> float:
-    """Dynamic COP from compressor modulation and heat generator temperature.
-
-    Two-regime piecewise model calibrated against real operating data,
-    refined in v0.3.1 with an approach-temperature term and a blended
-    regime transition:
-
-    Space Heating (heat_gen_temp ≤ 38 °C):
-        cop_base = 0.5833×m           if m < 12
-                 = 7.0                if 12 ≤ m ≤ 22
-                 = 7.988 − 0.0449×m  if m > 22
-        COP = cop_base × (17.5 + k) / (lift + k)
-
-    DHW (heat_gen_temp ≥ 42 °C):
-        cop_base = 4.626 − 0.0417×m  if m ≤ 33
-                 = 3.679 − 0.0130×m  if 33 < m ≤ 60
-                 = 3.500 − 0.0100×m  if m > 60
-        COP = cop_base × (39.5 + k) / (lift + k)
-
-    38 °C < heat_gen_temp < 42 °C: linear blend of the two regime values
-    (weight (t − 38)/4 toward DHW), removing the step discontinuity the
-    hard 40 °C split produced in the electrical-power output mid-charge.
-
-    ``approach_k`` (default DEFAULT_APPROACH_K_C = 7.0 °C, configurable via
-    the CONF_APPROACH_K option) models the combined heat-exchanger approach
-    temperatures: the refrigerant works between roughly T_source − approach
-    and T_gen + approach, so the effective lift saturates instead of going
-    to zero. Because k is added to the reference lift as well, the model is
-    unchanged at its calibration anchors; k = 0 reproduces the pre-v0.3.1
-    formula exactly.
-
-    ``source_temp`` defaults to COP_SOURCE_TEMP but is normally passed in from
-    the coordinator's configurable, seasonally-adjustable option (there is no
-    CAN datapoint for ground-loop temperature on this installation).
-
-    Returns 0.0 when the heat pump is not running (m ≤ 1) or during a
-    cold start where T_gen has not yet risen above the source temperature.
-    Final result clamped to [COP_CLAMP_MIN, COP_CLAMP_MAX].
-    """
-    if modulation <= 1.0 or heat_gen_temp <= source_temp:
-        return 0.0
-
-    k = max(0.0, approach_k)
-    lift_eff = (heat_gen_temp - source_temp) + k
-    cop_sh = _cop_base_sh(modulation) * ((COP_SH_LIFT_REF + k) / lift_eff)
-    cop_dhw = _cop_base_dhw(modulation) * ((COP_DHW_LIFT_REF + k) / lift_eff)
-
-    if heat_gen_temp <= COP_BLEND_LOW_TGEN:
-        cop = cop_sh
-    elif heat_gen_temp >= COP_BLEND_HIGH_TGEN:
-        cop = cop_dhw
-    else:
-        w = ((heat_gen_temp - COP_BLEND_LOW_TGEN)
-             / (COP_BLEND_HIGH_TGEN - COP_BLEND_LOW_TGEN))
-        cop = (1.0 - w) * cop_sh + w * cop_dhw
-
-    return max(COP_CLAMP_MIN, min(COP_CLAMP_MAX, round(cop, 4)))
-
-
 # ── Health index (v0.3.2) ──────────────────────────────────────────────────
 # Self-referential heat-pump health model. Two MEASURED daily features fused
 # with Hotelling's T² against the unit's own rolling baseline:
@@ -426,7 +347,7 @@ def calculate_cop(
 #
 # Design invariants (see AUDIT_v0.3.2 §"Model provenance"):
 #   • ONLY measured CAN datapoints enter the model — the synthetic
-#     calculate_cop() output is deliberately NOT an input (it contains no
+#     the displayed model COP is deliberately NOT an input (it contains no
 #     measured electrical quantity, so η built on it would be circular).
 #   • Mode gate uses real status datapoints: DHW via DpId 2052 == 8,
 #     passive cooling via DpId 2051 == 9 (NOT the derived cooling-energy

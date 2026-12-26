@@ -1,9 +1,9 @@
 # Hoval CAN — Home Assistant Integration
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
-![Version](https://img.shields.io/badge/version-0.4.0-blue)
-![HA min version](https://img.shields.io/badge/HA-2025.12%2B-green)
-![Tests](https://img.shields.io/badge/tests-317%20checks-brightgreen)
+![Version](https://img.shields.io/badge/version-0.5.5-blue)
+![HA min version](https://img.shields.io/badge/HA-2026.11%2B-green)
+![Tests](https://img.shields.io/badge/tests-478%20checks-brightgreen)
 
 Local-push integration for Hoval heat pump systems with the **WLAN Gateway**. Connects to the proprietary CAN-BUS TCP stream on port 3113. No cloud, no Modbus module required. Strictly **read-only** — nothing is ever written to the bus.
 
@@ -35,13 +35,13 @@ Enter the gateway IP address. Port defaults to 3113. HA tests the connection bef
 |---|---|---|---|
 | **Electric Heater Rated Power** | 3.0 kW | 0.5–12.0 kW | Check unit data plate |
 | **Passive Cooling Power** | 100 W | 0–500 W | Legacy — kept for its own entity's history; **no longer** part of Total Electrical Power/Energy (see below) |
-| **Ground-Loop Source Temperature** | 16.5 °C | −5–25 °C | No CAN datapoint reports this; adjust manually as the ground loop shifts seasonally (read the analog gauge on the line coming *from* the borehole during a long compressor run). Feeds the COP lift calculation. Default 16.5 °C, measured on a reference installation with a deep borehole (small annual swing) |
-| **COP Approach Temperature k** | 7.0 °C | 0–15 °C | *(v0.3.1)* Combined evaporator + condenser heat-exchanger approach temperature in the COP lift correction. Preserves the calibrated anchors; prevents the COP from pinning at the 8.5 clamp at small lifts. **Calibration knob:** raise k if the integration over-reads electricity vs. the hardware counter (Total WEZ Electrical Energy, DpId 23009), lower it if it under-reads — each ±1 °C ≈ ∓2–3 % on space-heating electricity. 0 reproduces the pre-v0.3.1 formula |
+| **Model Source Temperature** | 16.5 °C | −5–25 °C | Tuning value of the electrical model, **not** a thermometer reading: it was fitted together with the other model constants. Leave it at 16.5 °C; entering the real brine temperature makes the power read too high. Also the constant source input of the health index |
+| **Brine inlet temperature sensor** | *(empty)* | any temperature sensor | *(v0.5.5, optional)* Home Assistant sensor on the line coming **from** the borehole. Brine colder than 11.5 °C while running raises the calculated power (≈ 2.4 % per °C) and lowers the COP. See *Brine temperature sensor* |
 | **Brine/Source Pump Power** | 30 W | 0–200 W | Ground-loop circulation pump. Same class of high-efficiency pump as the heating-circuit pump per Hoval's spec sheet — **estimate**, confirm against the actual pump if you can |
-| **Heating Circuit Pump Power** | 20 W | 0–100 W | Median of the pump's own nameplate dynamic range (4–40 W) |
+| **Heating Circuit Pump Power** | 20 W | 0–100 W | Nameplate dynamic range 4–40 W. *(v0.5.5)* also counted between compressor runs while the circuit has heating demand |
 | **Standby Power** | 12 W | 0–100 W | TopTronic E controller + 3-way valve actuator idle draw. Always added, independent of heat pump/DHW/cooling state |
 
-COP is **not** configurable — it is calculated automatically from live sensor data (see below); only the source temperature it needs is exposed here.
+COP is **not** configurable — it follows from the electrical model (see below).
 
 ---
 
@@ -97,113 +97,51 @@ See entity registry after installation.
 
 ---
 
-## Dynamic COP Calculation
+## COP
 
-COP is calculated automatically from two live sensor values — **no HA template helper needed**.
+`sensor.hoval_can_heat_pump_cop` *(redefined in v0.5.5, same entity)*:
 
-### Source entities
-| Variable | Entity | DpId |
-|---|---|---|
-| `m` — modulation % | `sensor.hoval_can_compressor_modulation` | 20052 |
-| `t` — heat generator °C | `sensor.hoval_can_heat_generator_temperature` | 7 |
-| `t_source` — ground-loop temperature °C | *(no CAN datapoint — Options → Ground-Loop Source Temperature, default 16.5 °C as of v0.3.1)* | — |
-| `k` — approach temperature °C | *(Options → COP Approach Temperature k, default 7.0 °C, v0.3.1)* | — |
-
-### Two-regime formula
-
-**Guard-rails:** if `m ≤ 1` or `t ≤ t_source` → COP = 0.0 (heat pump off / cold start)
-
-Both regimes share the *effective lift* (v0.3.1):
 ```
-lift_eff = (t − t_source) + k
-```
-`k` (default 7.0 °C, configurable) models the combined evaporator + condenser
-heat-exchanger approach temperatures: the refrigerant works between roughly
-`t_source − approach` and `t + approach`, so the effective lift saturates
-instead of shrinking to zero. Because `k` is added to the reference lift too,
-the model is **unchanged at its calibration anchors**, and `k = 0` reproduces
-the pre-v0.3.1 bare-lift formula exactly.
-
-**Space Heating regime** (t ≤ 38 °C) — low temperature lift:
-```
-cop_base = 0.5833 × m            if m < 12
-         = 7.0                   if 12 ≤ m ≤ 22
-         = 7.988 − 0.0449 × m   if m > 22
-
-COP_SH = cop_base × ((17.5 + k) / lift_eff)
-```
-Reference: lift = 17.5 °C (t_gen = 30 °C at t_source = 12.5 °C)
-
-**DHW regime** (t ≥ 42 °C) — high temperature lift:
-```
-cop_base = 4.626 − 0.0417 × m   if m ≤ 33
-         = 3.679 − 0.0130 × m   if 33 < m ≤ 60
-         = 3.500 − 0.0100 × m   if m > 60
-
-COP_DHW = cop_base × ((39.5 + k) / lift_eff)
-```
-Reference: lift = 39.5 °C (t_gen = 52 °C at t_source = 12.5 °C)
-
-**Blended transition** (38 °C < t < 42 °C, v0.3.1) — removes the ~16–19 %
-power step the previous hard 40 °C split produced mid-DHW-charge:
-```
-w   = (t − 38) / 4
-COP = (1 − w) × COP_SH + w × COP_DHW
+COP  = heat output / total heat-pump power (compressor + both pumps)
+heat = 6.27 + 0.166 × (modulation − 30) − 0.053 × (T_gen − 35)   [kW]
 ```
 
-Final result clamped to [1.0, 8.5].
+- The power is exactly the value behind the electrical power sensors, so COP and
+  electricity can no longer disagree.
+- The heat line is a fit of the heat output the unit itself reports
+  (`current_heating_power`, DpId 29051). The raw value is not used directly
+  because it is polled only every ~15 min and keeps its last value after a stop.
+- 0.0 while the compressor is off, Unknown until on/off and the heat-generator
+  temperature are known.
+- The reported heat output is Hoval's own estimate. A rough storage-tank heat
+  balance on five boost charges came out about 10–15 % lower (tank losses not
+  included), so the true COP may be somewhat below the displayed one.
 
-### Verification template (optional cross-check)
+Up to v0.5.4 the sensor showed an older stand-alone formula that read about
+15–20 % high in space heating. Expect a step down in its history.
 
-To verify the integration's COP against raw HA values, add to `configuration.yaml`:
+---
 
-```yaml
-template:
-  - sensor:
-      - name: "Hoval COP Verification"
-        unique_id: hoval_cop_verification
-        unit_of_measurement: "COP"
-        state_class: measurement
-        icon: mdi:heating-coil
-        state: >
-          {% set m = states('sensor.hoval_can_compressor_modulation') | float(0) %}
-          {% set t = states('sensor.hoval_can_heat_generator_temperature') | float(0) %}
-          {% set t_source = 16.5 %}
-          {% set k = 7.0 %}
-          {% if m <= 1 or t <= t_source %}
-            0.0
-          {% else %}
-            {% set lift_eff = (t - t_source) + k %}
-            {% if m < 12 %}{% set cb_sh = 0.5833 * m %}
-            {% elif m <= 22 %}{% set cb_sh = 7.0 %}
-            {% else %}{% set cb_sh = 7.988 - (0.0449 * m) %}{% endif %}
-            {% if m <= 33 %}{% set cb_dhw = 4.626 - (0.0417 * m) %}
-            {% elif m <= 60 %}{% set cb_dhw = 3.679 - (0.0130 * m) %}
-            {% else %}{% set cb_dhw = 3.500 - (0.0100 * m) %}{% endif %}
-            {% set cop_sh  = cb_sh  * ((17.5 + k) / lift_eff) %}
-            {% set cop_dhw = cb_dhw * ((39.5 + k) / lift_eff) %}
-            {% if t <= 38 %}{% set cop = cop_sh %}
-            {% elif t >= 42 %}{% set cop = cop_dhw %}
-            {% else %}
-              {% set w = (t - 38) / 4 %}
-              {% set cop = (1 - w) * cop_sh + w * cop_dhw %}
-            {% endif %}
-            {{ cop | round(4) | max(1.0) | min(8.5) }}
-          {% endif %}
-        availability: >
-          {{ has_value('sensor.hoval_can_compressor_modulation') and
-             has_value('sensor.hoval_can_heat_generator_temperature') }}
-```
+## Brine temperature sensor *(optional, v0.5.5)*
 
-This should always match `sensor.hoval_can_heat_pump_cop` — it is the same formula using the same source entities. **Note:** the template above hardcodes `t_source = 16.5` and `k = 7.0` — if you've changed the Ground-Loop Source Temperature or COP Approach Temperature options away from their defaults, update these lines to match, or the verification will drift from the live sensor.
+The bus carries no brine temperature. If you have your own sensor on the line
+coming from the borehole, select it under **Configure**.
 
-### Physical basis
+- **It corrects, it does not replace.** Model source temperature = 16.5 °C +
+  min(0, brine − 11.5 °C), limited to −8 K. 11.5 °C is the running brine inlet at
+  which the model was calibrated.
+- **Only colder brine acts.** With warmer brine (autumn, ~13 °C) the model
+  already matched the meter without correction.
+- **Only settled readings count:** taken after 10 minutes of compressor
+  operation. At rest a pipe probe drifts toward room temperature.
+- **On failure** (unavailable, no report for an hour, outside −10…30 °C) the last
+  settled value is kept for 24 h, then the correction is dropped.
+- Attributes of *Heat Pump Electrical Power*: `brine_used_c`,
+  `brine_correction_k`, `total_without_brine_correction_kw`.
+- Not used for the health index or passive cooling.
 
-The formula models two distinct operating regimes with live temperature-lift correction:
-
-- **cop_base** captures the heat pump's efficiency curve as a function of compressor loading
-- **Lift ratio** ((reference_lift + k) / (actual_lift + k)) corrects for actual operating conditions — higher lift reduces COP, lower lift improves it, matching the second law of thermodynamics. The **approach term k** (v0.3.1) reflects that the refrigerant cycle works across the heat-exchanger approach temperatures in addition to the water-side lift, so real machines *saturate* at small lifts rather than diverging — without it, a warm summer borehole (16.5 °C) plus floor-heating flow temperatures would pin the COP at the 8.5 clamp for most of the heating season, turning the model into a hardcoded constant exactly where it runs the most
-- **Blended regime transition (38–42 °C, v0.3.1)** separates efficient floor-heating operation from high-temperature DHW mode without the step discontinuity a hard split produces in the electrical-power output mid-charge
+The size of the correction follows from the model's physics and has not yet been
+confirmed against a meter with cold brine.
 
 ---
 
@@ -211,10 +149,14 @@ The formula models two distinct operating regimes with live temperature-lift cor
 
 ### Heat pump (compressor)
 ```
-elec_power  = thermal_kW / COP(m, T_gen, source_temp, k)   [0 when COP=0]
-elec_energy += elec_power × elapsed_hours   (left Riemann sum)
+Q     = 7.1 + 0.186 × (modulation − 30)                      [kW, model heat]
+lift  = max(0, T_gen − T_source) + 22.3 + 0.70 × (Q − 7.1)   [K]
+total = Q × lift / (0.772 × (T_gen + 273.15))                [kW, incl. pumps]
+compressor = total − brine pump − heating pump options
 ```
-COP at the start of each interval is stored so accuracy is maintained when COP changes between updates. As of v0.3.1 the integrator re-samples on **every COP input** — thermal power (29051), modulation (20052) *and* T_gen (7) — and a 60-second timer additionally commits the open interval at freshly recomputed values. CAN broadcasts only on change, so previously a long constant-thermal plateau (a DHW charge holding max power while T_gen climbs and COP falls) was integrated at the COP frozen at the start of the plateau; staleness is now capped at 60 s. The same applies to Total Electrical Energy, whose 60-second tick now *commits* at a recomputed rate instead of only refreshing the display. `source_temp` (default 16.5 °C) and `k` (default 7.0 °C) are the configurable options above — no CAN datapoint reports them.
+Calibrated against a reference electricity meter. `T_source` is the model source
+temperature option plus the optional brine correction. Energy is a left Riemann
+sum, re-sampled on every model input and at least once a minute.
 
 ### Electric heater
 ```
@@ -224,11 +166,12 @@ elec_energy += elec_power × elapsed_hours
 
 ### Brine pump / Heating pump (new in v0.3.0)
 ```
-pumps_active = heat_pump_active (modulation > threshold) OR passive_cooling_on
-elec_power    = brine_pump_kw + heating_pump_kw   (when pumps_active)
+pumps_active        = heat_pump_active OR passive_cooling_on
+heating_pump_active = pumps_active OR heating circuit status == 1   (v0.5.5)
+elec_power    = brine_pump_kw (pumps_active) + heating_pump_kw (heating_pump_active)
 elec_energy  += elec_power × elapsed_hours
 ```
-Both pumps share the same trigger: they run whenever the compressor is drawing (heating/DHW) *or* the heating circuit is in passive/free cooling, since passive cooling circulates the ground loop through the floor circuit with the compressor bypassed.
+Since v0.5.5 the heating pump also counts between compressor runs while the circuit has heating demand (metered step ~50 W). Otherwise both pumps share the same trigger: they run whenever the compressor is drawing (heating/DHW) *or* the heating circuit is in passive/free cooling, since passive cooling circulates the ground loop through the floor circuit with the compressor bypassed.
 
 ### Standby (new in v0.3.0)
 ```
@@ -413,10 +356,10 @@ Beyond the compressor and the DHW heater, three more always-relevant loads are n
 | Load | Entity | Trigger | Default |
 |---|---|---|---|
 | Ground-loop (brine/source) pump | `sensor.hoval_can_brine_pump_power` | Compressor active **or** passive cooling active | 30 W |
-| Heating-circuit pump | `sensor.hoval_can_heating_pump_power` | Same trigger as brine pump | 20 W |
+| Heating-circuit pump | `sensor.hoval_can_heating_pump_power` | As brine pump, plus heating demand between compressor runs *(v0.5.5)* | 20 W |
 | Standby (controller + valve actuator) | `sensor.hoval_can_standby_power` | Always, whenever connected | 12 W |
 
-The brine and heating pump share a trigger because passive ("free") cooling circulates the ground loop through the floor circuit with the compressor bypassed — both pumps physically run in that mode, not just during active heating/DHW. This is why the older single `cooling_power_kw` estimate was retired from the Total calculation: it modelled the same two pumps as one lump figure, and keeping it alongside the new per-pump terms would double-count.
+Both pumps run in passive cooling because passive ("free") cooling circulates the ground loop through the floor circuit with the compressor bypassed — both pumps physically run in that mode, not just during active heating/DHW. This is why the older single `cooling_power_kw` estimate was retired from the Total calculation: it modelled the same two pumps as one lump figure, and keeping it alongside the new per-pump terms would double-count.
 
 The brine pump's default (30 W) is an estimate — Hoval's own spec sheet confirms it's the same class of speed-regulated high-efficiency circulator as the heating-circuit pump (not a separate high-draw unit), but the exact wattage hasn't been independently measured on this installation. Update the option once you've confirmed it against the actual pump.
 
@@ -433,6 +376,25 @@ Live CAN data always overwrites a restored value the moment it arrives. A corrup
 ---
 
 ## Changelog
+
+### v0.5.5 — Winter calibration, consistent COP, optional brine sensor
+
+Entity IDs, units and history unchanged. Requires Home Assistant 2026.11+.
+
+- **Power +3 %.** 189 metered compressor runs (Sep–Dec, 30–80 % modulation):
+  v0.5.4 read 1–3 % low in space heating in every period; now 0…+2 %. Hot-water
+  charges −6 % → −4 % (8 runs). The "~6 % low" noted for v0.5.4 was mostly an
+  artefact of the baseline used in that analysis.
+- **COP from the electrical model.** Heat output / total power instead of the old
+  stand-alone formula, which read 15–20 % high in space heating. The displayed
+  value steps down.
+- **Heating pump counted between compressor runs** while the circuit has heating
+  demand (~0.2 kWh/day on the reference installation).
+- **Optional brine inlet sensor** (Configure): colder brine raises power and lowers
+  COP. Empty = no change.
+- The option *COP Approach Temperature k* is gone (it only fed the old COP formula);
+  a stored value is ignored. *Ground-Loop Source Temperature* is now labelled
+  *Model Source Temperature* — same setting, keep your value.
 
 ### v0.5.4 — Live compressor modulation (DpId 30)
 

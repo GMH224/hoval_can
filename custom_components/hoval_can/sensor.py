@@ -21,7 +21,8 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import (
     DOMAIN, PERSISTENT_DPIDS, SENSOR_DESCRIPTIONS,
-    DP_HEAT_GEN, DP_MODULATION, DP_THERMAL_POWER, DP_OPMSG, MODEL_INPUT_DPIDS,
+    DP_MODULATION, DP_THERMAL_POWER, DP_OPMSG, DP_HP_POWER, DP_STATUS_HC,
+    MODEL_INPUT_DPIDS,
     connection_signal, cooling_signal, dp_signal, health_signal,
     heater_signal,
 )
@@ -182,17 +183,11 @@ class HovalPersistentSensor(HovalSensor, RestoreEntity):
 # ── Dynamic COP sensor ─────────────────────────────────────────────────────
 
 class HovalDynamicCOPSensor(HovalBaseEntity):
-    """Live COP calculated from compressor modulation and heat generator temperature.
+    """Live COP = heat output / total heat-pump power incl. pumps (v0.5.5).
 
-    Two-regime piecewise model with approach-temperature correction and a
-    blended transition (see const.calculate_cop, v0.3.1):
-      • T_gen ≤ 38 °C → Space Heating regime
-      • T_gen ≥ 42 °C → DHW regime
-      • in between   → linear blend of both
-
-    Shows 0.0 when heat pump is not running (modulation ≤ 1 or T_gen at/below
-    the configured source temperature). Stays Unknown until both source
-    DatapointIds have been received.
+    Same electrical model as the power sensors (coordinator.cop). 0.0 while the
+    compressor is off, Unknown until on/off and T_gen are known. Up to v0.5.4
+    this showed a separate legacy formula that read ~20 % high in heating.
     """
     _attr_state_class                  = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement   = "COP"
@@ -206,7 +201,7 @@ class HovalDynamicCOPSensor(HovalBaseEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        for dpid in (DP_MODULATION, DP_HEAT_GEN):
+        for dpid in MODEL_INPUT_DPIDS:
             self.async_on_remove(
                 async_dispatcher_connect(
                     self.hass,
@@ -217,10 +212,10 @@ class HovalDynamicCOPSensor(HovalBaseEntity):
 
     @callback
     def _update(self) -> None:
-        if (self._coord.get_value(DP_MODULATION) is None
-                or self._coord.get_value(DP_HEAT_GEN) is None):
-            return   # wait until both inputs are available
-        self._attr_native_value = self._coord.cop
+        cop = self._coord.cop
+        if cop is None and self._attr_native_value is None:
+            return   # still waiting for the inputs
+        self._attr_native_value = cop
         self.async_write_ha_state()
 
 
@@ -550,7 +545,12 @@ class HovalHeatPumpElecPowerSensor(HovalBaseEntity):
     def extra_state_attributes(self):
         return {"model_in_range": self._coord.model_in_range,
                 "opmsg_overridden": self._coord.opmsg_overridden,
-                "onoff_source": self._coord.onoff_source}
+                "onoff_source": self._coord.onoff_source,
+                "brine_used_c": self._coord.brine_used_c,
+                "brine_correction_k": round(self._coord.brine_correction_k, 2),
+                "total_without_brine_correction_kw": (
+                    None if self._coord.heat_pump_total_uncorrected_kw is None
+                    else round(self._coord.heat_pump_total_uncorrected_kw, 3))}
 
     @callback
     def _update(self) -> None:
@@ -707,6 +707,7 @@ class HovalBrinePumpPowerSensor(HovalBaseEntity):
         for sig in (
             dp_signal(self._entry.entry_id, DP_MODULATION),
             dp_signal(self._entry.entry_id, DP_OPMSG),   # v0.5.0 on/off source
+            dp_signal(self._entry.entry_id, DP_HP_POWER),
             cooling_signal(self._entry.entry_id),
         ):
             self.async_on_remove(
@@ -731,8 +732,9 @@ class HovalBrinePumpPowerSensor(HovalBaseEntity):
 class HovalHeatingPumpPowerSensor(HovalBaseEntity):
     """Instantaneous power of the heating-circuit circulation pump.
 
-    Same trigger as the brine pump (coordinator.pumps_active): the pump runs
-    during active heating/DHW and during passive cooling. Returns
+    Runs with the brine pump (compressor on, passive cooling) and, since
+    v0.5.5, also in compressor pauses while the heating circuit has demand
+    (coordinator.heating_pump_active). Returns
     heating_pump_power_w (configurable, default 20 W — the median of the
     pump's own 4-40 W nameplate range)."""
     _attr_device_class               = SensorDeviceClass.POWER
@@ -752,6 +754,8 @@ class HovalHeatingPumpPowerSensor(HovalBaseEntity):
         for sig in (
             dp_signal(self._entry.entry_id, DP_MODULATION),
             dp_signal(self._entry.entry_id, DP_OPMSG),   # v0.5.0 on/off source
+            dp_signal(self._entry.entry_id, DP_HP_POWER),
+            dp_signal(self._entry.entry_id, DP_STATUS_HC),
             cooling_signal(self._entry.entry_id),
         ):
             self.async_on_remove(
@@ -760,7 +764,7 @@ class HovalHeatingPumpPowerSensor(HovalBaseEntity):
 
     @callback
     def _update(self) -> None:
-        active = self._coord.pumps_active
+        active = self._coord.heating_pump_active
         if active is None and not self._has_value:
             return
         if active is not None:
@@ -818,6 +822,7 @@ class HovalTotalElecPowerSensor(HovalBaseEntity):
             *(dp_signal(self._entry.entry_id, d) for d in MODEL_INPUT_DPIDS),
             heater_signal(self._entry.entry_id),
             cooling_signal(self._entry.entry_id),
+            dp_signal(self._entry.entry_id, DP_STATUS_HC),   # v0.5.5 heating pump
         ):
             self.async_on_remove(
                 async_dispatcher_connect(self.hass, sig, self._update)
@@ -837,7 +842,8 @@ class HovalTotalElecPowerSensor(HovalBaseEntity):
         heater_elec = self._coord.heater_power_kw if heater_on else 0.0
         pumps_on    = bool(self._coord.pumps_active)  # None -> False (zero-fill)
         brine_elec   = self._coord.brine_pump_kw if pumps_on else 0.0
-        heating_elec = self._coord.heating_pump_kw if pumps_on else 0.0
+        heating_elec = (self._coord.heating_pump_kw
+                        if self._coord.heating_pump_active else 0.0)   # v0.5.5
         standby_elec = self._coord.standby_kw  # always on, never zero-filled
         self._attr_native_value = round(
             hp_elec + heater_elec + brine_elec + heating_elec + standby_elec, 3
@@ -896,6 +902,7 @@ class HovalTotalElecEnergySensor(HovalBaseEntity, RestoreEntity):
             *(dp_signal(self._entry.entry_id, d) for d in MODEL_INPUT_DPIDS),
             heater_signal(self._entry.entry_id),
             cooling_signal(self._entry.entry_id),
+            dp_signal(self._entry.entry_id, DP_STATUS_HC),   # v0.5.5 heating pump
         ):
             self.async_on_remove(
                 async_dispatcher_connect(self.hass, sig, self._update)
@@ -937,7 +944,8 @@ class HovalTotalElecEnergySensor(HovalBaseEntity, RestoreEntity):
         heater_elec = self._coord.heater_power_kw if heater_on else 0.0
         pumps_on    = bool(self._coord.pumps_active)
         brine_elec   = self._coord.brine_pump_kw if pumps_on else 0.0
-        heating_elec = self._coord.heating_pump_kw if pumps_on else 0.0
+        heating_elec = (self._coord.heating_pump_kw
+                        if self._coord.heating_pump_active else 0.0)   # v0.5.5
         standby_elec = self._coord.standby_kw
         return hp_elec + heater_elec + brine_elec + heating_elec + standby_elec
 

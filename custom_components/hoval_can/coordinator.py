@@ -22,7 +22,8 @@ from .const import (
     CONF_HEATER_POWER, DEFAULT_HEATER_POWER_KW, DEFAULT_PORT,
     CONF_COOLING_POWER, DEFAULT_COOLING_POWER_W,
     CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C,
-    CONF_APPROACH_K, DEFAULT_APPROACH_K_C, APPROACH_K_MIN, APPROACH_K_MAX,
+    CONF_BRINE_ENTITY, BRINE_SETTLE_S, BRINE_STALE_S, BRINE_HOLD_S,
+    BRINE_MIN_VALID_C, BRINE_MAX_VALID_C,
     CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W,
     CONF_HEATING_PUMP_POWER, DEFAULT_HEATING_PUMP_POWER_W,
     CONF_STANDBY_POWER, DEFAULT_STANDBY_POWER_W,
@@ -35,7 +36,7 @@ from .const import (
     SCHEDULE_GROUPS, SENSOR_BY_DPID, STRUCT_FMT, TBYTES,
     TCP_KEEPALIVE_IDLE, TCP_KEEPALIVE_INTERVAL, TCP_KEEPALIVE_COUNT,
     DP_DHW_ACTUAL, DP_DHW_SETPOINT, DP_STATUS_WW,
-    DP_STATUS_HC, HC_STATUS_PASSIVE_COOLING, DP_STATUS_HP,
+    DP_STATUS_HC, HC_STATUS_PASSIVE_COOLING, HC_STATUS_HEATING, DP_STATUS_HP,
     DP_HEAT_GEN, DP_MODULATION, DHW_STATUS_CHARGING,
     COMPRESSOR_RUNNING_MODULATION,
     DP_OPMSG, MODEL_INPUT_DPIDS, SH_VALIDATED_MAX_MODULATION,
@@ -43,9 +44,8 @@ from .const import (
     OPMSG_OVERRIDE_GUARD_S, OPMSG_FRESH_S, MODULATION_FRESH_S, OPMSG_STALE_WARN_S,
     DP_HP_POWER, HP_POWER_FRESH_S,
     HEATER_BOOST_MIN_SETPOINT, HEATER_LATCH_FALLBACK_DHW,
-    interp_curve, model_elec_kw,
+    interp_curve, model_elec_kw, model_heat_kw, brine_correction_k,
     PERSISTENT_DPIDS, PERSIST_SAVE_DELAY_S, STORAGE_VERSION,
-    calculate_cop,
     connection_signal, cooling_signal, dp_signal, heater_signal,
 )
 
@@ -142,6 +142,10 @@ class HovalCANCoordinator:
         self._run_started_at: float | None = None
         self._run_mod_seen: bool = False
         self._was_active: bool | None = None
+        # v0.5.5: optional measured brine temperature (settled values only).
+        self._brine_active_since: float | None = None
+        self._brine_settled_c: float | None = None
+        self._brine_settled_at: float | None = None
         # v0.5.0: frames dropped because their (group, number) did not match
         # the sensor's expected source — surfaced in diagnostics.
         self._source_mismatch: int = 0
@@ -171,28 +175,28 @@ class HovalCANCoordinator:
     # ── Public properties ─────────────────────────────────────────────────
 
     @property
-    def cop(self) -> float:
-        """Dynamic COP from live modulation and heat-generator temperature.
+    def cop(self) -> float | None:
+        """Live COP = heat output / total heat-pump power incl. pumps (v0.5.5).
 
-        Two-regime piecewise model (see const.calculate_cop for details):
-          • T_gen ≤ 38 °C → space heating regime
-          • T_gen ≥ 42 °C → DHW regime
-          • in between   → linear blend of both (v0.3.1)
-        The lift correction uses the configurable approach-temperature term
-        (approach_k_c, v0.3.1). Returns 0.0 when the heat pump is not running.
-        """
-        m = float(self._data.get(DP_MODULATION) or 0.0)
-        t = float(self._data.get(DP_HEAT_GEN)   or 0.0)
-        return calculate_cop(m, t, self.source_temp_c, self.approach_k_c)
+        Heat: const.model_heat_kw (fit of the unit's own reported output).
+        Power: heat_pump_total_kw, the same value the power sensors use, so COP
+        and electricity can no longer disagree. 0.0 while the compressor is off,
+        None while on/off or the generator temperature is unknown."""
+        kw = self.heat_pump_total_kw
+        if kw is None:
+            return None
+        if kw <= 0.0:
+            return 0.0
+        if self._data.get(DP_HEAT_GEN) is None:
+            return None
+        return round(model_heat_kw(*self._model_inputs()) / kw, 2)
 
     @property
     def source_temp_c(self) -> float:
-        """Ground-loop (brine) entering-fluid temperature, °C (options).
+        """Source temperature anchor of the electrical model, °C (options).
 
-        No CAN datapoint reports this on this installation — the Rücklauf/
-        Vorlauf Erdsonde gauges are analog-only. Manual, seasonally-adjusted
-        estimate; feeds the COP lift calculation.
-        """
+        A tuning value fitted together with the model constants, not the real
+        brine temperature (see const). Also the health index's source input."""
         try:
             return float(
                 self._entry.options.get(CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C)
@@ -200,23 +204,65 @@ class HovalCANCoordinator:
         except (TypeError, ValueError):
             return DEFAULT_SOURCE_TEMP_C
 
-    @property
-    def approach_k_c(self) -> float:
-        """Heat-exchanger approach temperature k, °C (options, v0.3.1).
+    # ── Measured brine temperature (v0.5.5, optional) ─────────────────────
 
-        Added to both the reference and the actual lift in calculate_cop so
-        the COP curve saturates at small lifts instead of diverging into the
-        clamp. Calibration knob against the DpId 23009 hardware counter; 0
-        reproduces the pre-v0.3.1 formula. Garbage coerced to the default,
-        out-of-range values clamped into [APPROACH_K_MIN, APPROACH_K_MAX].
-        """
+    @property
+    def brine_entity_id(self) -> str | None:
+        """Configured brine inlet sensor, None when not used."""
+        ent = self._entry.options.get(CONF_BRINE_ENTITY)
+        return ent if isinstance(ent, str) and ent else None
+
+    def _read_brine_c(self) -> float | None:
+        """Current sensor value in °C; None if missing, frozen or implausible."""
+        ent = self.brine_entity_id
+        state = self.hass.states.get(ent) if ent else None
+        if state is None:
+            return None
         try:
-            k = float(
-                self._entry.options.get(CONF_APPROACH_K, DEFAULT_APPROACH_K_C)
-            )
+            value = float(state.state)      # 'unavailable'/'unknown' → ValueError
         except (TypeError, ValueError):
-            return DEFAULT_APPROACH_K_C
-        return max(APPROACH_K_MIN, min(APPROACH_K_MAX, k))
+            return None
+        if state.attributes.get("unit_of_measurement") == "°F":
+            value = (value - 32.0) / 1.8
+        # last_reported also moves when the same value is reported again
+        # (last_updated does not), so a steady reading is not called frozen.
+        if (time.time() - state.last_reported.timestamp()) > BRINE_STALE_S:
+            return None
+        if not BRINE_MIN_VALID_C <= value <= BRINE_MAX_VALID_C:   # also NaN
+            return None
+        return value
+
+    def _update_brine(self) -> None:
+        """Take over a settled brine reading. Called on every model input frame
+        (every few seconds in the field), so no extra listener is needed."""
+        if self.brine_entity_id is None:
+            return
+        now = self._now()
+        if not self.heat_pump_active:
+            self._brine_active_since = None
+            return
+        if self._brine_active_since is None:
+            self._brine_active_since = now
+        if now - self._brine_active_since < BRINE_SETTLE_S:
+            return
+        value = self._read_brine_c()
+        if value is not None:
+            self._brine_settled_c = value
+            self._brine_settled_at = now
+
+    @property
+    def brine_used_c(self) -> float | None:
+        """Settled brine temperature the model uses, None = no correction."""
+        if (self.brine_entity_id is None or self._brine_settled_at is None
+                or self._now() - self._brine_settled_at > BRINE_HOLD_S):
+            return None
+        return self._brine_settled_c
+
+    @property
+    def brine_correction_k(self) -> float:
+        """Shift applied to the source anchor (K, ≤ 0; 0 without a sensor)."""
+        value = self.brine_used_c
+        return 0.0 if value is None else brine_correction_k(value)
 
     @property
     def brine_pump_kw(self) -> float:
@@ -383,6 +429,7 @@ class HovalCANCoordinator:
         self._connected_at = None
         self._was_active = None        # run start unknown after a gap
         self._run_started_at = None
+        self._brine_active_since = None   # v0.5.5: settle again after a gap
 
     def _track_compressor_evidence(self, dp_id: int, value: Any) -> None:
         """v0.5.2: record timing of 20053 off-switches and modulation frames.
@@ -413,15 +460,33 @@ class HovalCANCoordinator:
             return None
         if not active:
             return 0.0
+        # v0.5.5: anchor shifted by the measured brine (0 without a sensor)
+        return model_elec_kw(*self._model_inputs(),
+                             self.source_temp_c + self.brine_correction_k)
+
+    @property
+    def heat_pump_total_uncorrected_kw(self) -> float | None:
+        """heat_pump_total_kw without the brine correction (v0.5.5), so the
+        correction can be judged against a meter. Attribute / diagnostics."""
+        active = self.heat_pump_active
+        if active is None:
+            return None
+        if not active:
+            return 0.0
+        return model_elec_kw(*self._model_inputs(), self.source_temp_c)
+
+    def _model_inputs(self) -> tuple[float, float]:
+        """(modulation, T_gen) for the running compressor. Live DpId 30 first
+        (v0.5.4), else the DHW controller curve or the space-heating value."""
+        dhw = self.compressor_on_dhw    # v0.5.1: regime, not status alone
         t_gen_raw = self._data.get(DP_HEAT_GEN)
-        live = self._hp_power_fresh_value          # v0.5.4: real modulation
-        if self.compressor_on_dhw:      # v0.5.1: regime, not status alone
-            t_gen = float(t_gen_raw) if t_gen_raw is not None else 50.0
-            mod = live if live is not None else interp_curve(t_gen, DHW_MODULATION_CURVE)
-        else:
-            t_gen = float(t_gen_raw) if t_gen_raw is not None else 30.0
-            mod = live if live is not None else self._sh_modulation()
-        return model_elec_kw(mod, t_gen, self.source_temp_c)
+        t_gen = float(t_gen_raw) if t_gen_raw is not None else (50.0 if dhw else 30.0)
+        live = self._hp_power_fresh_value
+        if live is not None:
+            return live, t_gen
+        if dhw:
+            return interp_curve(t_gen, DHW_MODULATION_CURVE), t_gen
+        return self._sh_modulation(), t_gen
 
     @property
     def model_modulation(self) -> float | None:
@@ -429,14 +494,7 @@ class HovalCANCoordinator:
         while the compressor is off or on/off is unknown."""
         if not self.heat_pump_active:
             return None
-        live = self._hp_power_fresh_value
-        if live is not None:
-            return live
-        if self.compressor_on_dhw:
-            t_gen_raw = self._data.get(DP_HEAT_GEN)
-            t_gen = float(t_gen_raw) if t_gen_raw is not None else 50.0
-            return interp_curve(t_gen, DHW_MODULATION_CURVE)
-        return self._sh_modulation()
+        return self._model_inputs()[0]
 
     def _sh_modulation(self) -> float:
         """Space-heating modulation for the model (v0.5.3).
@@ -526,6 +584,19 @@ class HovalCANCoordinator:
         if hp is None and cool is None:
             return None
         return bool(hp) or bool(cool)
+
+    @property
+    def heating_pump_active(self) -> bool | None:
+        """Heating-circuit pump running (v0.5.5): with the brine pump, and also
+        in compressor pauses while the circuit has heating demand
+        (DpId 2051 == 1). The brine pump stays on `pumps_active`; passive
+        cooling is unchanged."""
+        both = self.pumps_active
+        if both:
+            return True
+        if self._data.get(DP_STATUS_HC) == HC_STATUS_HEATING:
+            return True
+        return both
 
     @property
     def heater_power_kw(self) -> float:
@@ -647,6 +718,7 @@ class HovalCANCoordinator:
                 "brine_pump_power_w": round(self.brine_pump_kw * 1000.0, 1),
                 "heating_pump_power_w": round(self.heating_pump_kw * 1000.0, 1),
                 "standby_power_w": round(self.standby_kw * 1000.0, 1),
+                "brine_temp_entity": self.brine_entity_id,
             },
             "derived": {
                 "cop": self.cop,
@@ -670,6 +742,11 @@ class HovalCANCoordinator:
                 },
                 "source_mismatch_frames": self._source_mismatch,
                 "pumps_active": self.pumps_active,
+                "heating_pump_active": self.heating_pump_active,
+                "brine_used_c": self.brine_used_c,
+                "brine_correction_k": self.brine_correction_k,
+                "heat_pump_total_uncorrected_kw":
+                    self.heat_pump_total_uncorrected_kw,
             },
             "datapoints_seen": len(self._data),
             "last_values": named,
@@ -1107,6 +1184,7 @@ class HovalCANCoordinator:
 
         if dp_id in MODEL_INPUT_DPIDS:
             self._update_run_state(dp_id, value)            # v0.5.3
+            self._update_brine()                            # v0.5.5
             self._update_dhw_latch()
             new_state = self.electric_heater_on
             if new_state != self._heater_on:

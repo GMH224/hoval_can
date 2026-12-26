@@ -166,58 +166,32 @@ def _frame(cmd, group, dpid, value):
 
 
 def test_cop():
-    print("== COP validation points (v0.3.1: approach-k + regime blend) ==")
-    cop = const.calculate_cop
+    print("== COP = heat / total power (v0.5.5) ==")
+    q = const.model_heat_kw
+    approx("heat at 30 %, 35 C", q(30, 35.0), 6.27, 1e-6)
+    approx("heat at 70 %, 46 C (metered polls 12.0)", q(70, 46.0), 12.0, 0.4)
+    approx("heat at 33 %, 57 C (polls 5.9)", q(33, 57.0), 5.9, 0.35)
+    expect("modulation floored at 30 %", q(10, 35.0) == q(30, 35.0))
+    expect("T_gen clamped to the fitted range",
+           q(30, 80.0) == q(30, 60.0) and q(30, 5.0) == q(30, 25.0))
 
-    # Calibration anchors (lift == reference lift) are k-INVARIANT by
-    # construction: (ref+k)/(lift+k) == 1 at the anchor. Pin them with the
-    # historical source_temp=12.5 explicitly (option default is now 16.5).
-    approx("anchor SH t=30 m=12 src=12.5", cop(12, 30, 12.5), 7.0)
-    approx("anchor SH t=30 m=33 src=12.5", cop(33, 30, 12.5), 6.51)
-    approx("anchor SH t=30 m=50 src=12.5", cop(50, 30, 12.5), 5.74)
-    approx("anchor DHW t=52 m=33 src=12.5", cop(33, 52, 12.5), 3.25)
-    approx("anchor DHW t=52 m=100 src=12.5", cop(100, 52, 12.5), 2.50)
-    # ... and independently of k:
-    approx("anchor k-invariant (k=0)",  cop(50, 30, 12.5, 0.0), 5.74)
-    approx("anchor k-invariant (k=15)", cop(50, 30, 12.5, 15.0), 5.74)
-
-    # k=0 reproduces the pre-v0.3.1 bare-lift formula OFF-anchor too
-    # (legacy: cop_base * ref/lift).
-    approx("legacy k=0 SH t=35 m=50",  cop(50, 35, 12.5, 0.0), 4.4668)
-    approx("legacy k=0 DHW t=45 m=50", cop(50, 45, 12.5, 0.0), 3.6814)
-
-    # k>0 saturates the lift correction: raises COP above the bare-lift value
-    # when lift > ref side of the curve is steep (off-anchor, larger lift).
-    approx("k=7 SH t=35 m=50", cop(50, 35, 12.5, 7.0), 4.7696)
-    expect("k raises COP off-anchor (lift>ref)",
-           cop(50, 35, 12.5, 7.0) > cop(50, 35, 12.5, 0.0))
-
-    # Regime blend (38-42 °C): continuous at both edges, monotone across,
-    # strictly between the pure-regime endpoint values at the centre.
-    lo  = cop(50, 38.0, 12.5, 7.0)
-    mid = cop(50, 40.0, 12.5, 7.0)
-    hi  = cop(50, 42.0, 12.5, 7.0)
-    approx("blend edge t=38 == pure SH",  lo, 4.3293)
-    approx("blend edge t=42 == pure DHW", hi, 3.8589)
-    approx("blend centre t=40",           mid, 4.0805)
-    expect("blend strictly between endpoints", hi < mid < lo)
-    # Continuity: values just inside the window stay within 1% of the edges.
-    expect("blend continuous at low edge",
-           abs(cop(50, 38.01, 12.5, 7.0) - lo) < 0.05)
-    expect("blend continuous at high edge",
-           abs(cop(50, 41.99, 12.5, 7.0) - hi) < 0.05)
-
-    # New defaults (source_temp 16.5, k 7.0) at this installation's typical
-    # operating points.
-    approx("defaults SH t=30 m=30",  cop(30, 30), 7.9368)
-    approx("defaults DHW t=52 m=50", cop(50, 52), 3.3141)
-
-    # Guards & clamps (against the NEW default source temp).
-    expect("off m<=1 -> 0", cop(1, 30) == 0.0)
-    expect("cold t<=source (16.5) -> 0", cop(50, 16.5) == 0.0)
-    expect("clamp max 8.5 at tiny lift", cop(15, 18.0) == 8.5)
-    expect("negative k treated as 0",
-           cop(50, 35, 12.5, -3.0) == cop(50, 35, 12.5, 0.0))
+    def run(mod, tg):
+        co = _co()
+        co._update_dp(const.DP_HEAT_GEN, tg)
+        co._update_dp(const.DP_HP_POWER, mod)
+        return co
+    co = run(30, 36.0)
+    approx("COP = heat / total power", co.cop,
+           q(30, 36.0) / co.heat_pump_total_kw, 0.006)
+    expect("space heating 30 %, 36 C: 4.6-5.3", 4.6 <= co.cop <= 5.3)
+    expect("hot water 33 %, 57 C: 2.8-3.2", 2.8 <= run(33, 57.0).cop <= 3.2)
+    expect("COP falls with T_gen", run(30, 42.0).cop < run(30, 32.0).cop)
+    expect("COP falls with load", run(70, 40.0).cop < run(35, 40.0).cop)
+    expect("off -> 0.0", run(0, 36.0).cop == 0.0)
+    co = _co()
+    expect("nothing seen -> None", co.cop is None)
+    co._update_dp(const.DP_HP_POWER, 40)
+    expect("running, T_gen unknown -> None", co.cop is None)
 
 
 def test_decode():
@@ -435,6 +409,10 @@ def test_cooling_sensors():
             return self._cop
 
         @property
+        def heating_pump_active(self):      # v0.5.5
+            return self.pumps_active
+
+        @property
         def compressor_elec_kw(self):
             # v0.5.0 interface; the fake derives it from thermal/COP so the
             # composition and integration arithmetic below stays unchanged.
@@ -546,6 +524,10 @@ def test_integrator_resample():
         @property
         def cop(self):
             return self._cop
+
+        @property
+        def heating_pump_active(self):      # v0.5.5
+            return self.pumps_active
 
         @property
         def compressor_elec_kw(self):
@@ -661,39 +643,6 @@ def test_power_model_options():
     approx("override source_temp_c 9.0", co.source_temp_c, 9.0)
     co = _co_with_options({const.CONF_SOURCE_TEMP: "bad"})
     approx("garbage source_temp_c -> default", co.source_temp_c, 16.5)
-
-    # approach_k_c (v0.3.1): default, override, garbage, out-of-range clamp
-    co = _co_with_options({})
-    approx("default approach_k_c 7.0", co.approach_k_c, 7.0)
-    co = _co_with_options({const.CONF_APPROACH_K: 4.0})
-    approx("override approach_k_c 4.0", co.approach_k_c, 4.0)
-    co = _co_with_options({const.CONF_APPROACH_K: "bad"})
-    approx("garbage approach_k_c -> default", co.approach_k_c, 7.0)
-    co = _co_with_options({const.CONF_APPROACH_K: -2.0})
-    approx("negative approach_k_c -> clamped 0", co.approach_k_c, 0.0)
-    co = _co_with_options({const.CONF_APPROACH_K: 99.0})
-    approx("oversized approach_k_c -> clamped max", co.approach_k_c,
-           const.APPROACH_K_MAX)
-
-    # coordinator.cop consumes BOTH options: same live data, k=0 vs k=7
-    # differ off-anchor; explicit source override shifts the lift.
-    co0 = _co_with_options({const.CONF_SOURCE_TEMP: 12.5,
-                            const.CONF_APPROACH_K: 0.0})
-    co7 = _co_with_options({const.CONF_SOURCE_TEMP: 12.5,
-                            const.CONF_APPROACH_K: 7.0})
-    for c in (co0, co7):
-        c._update_dp(const.DP_MODULATION, 50)
-        c._update_dp(const.DP_HEAT_GEN, 35.0)
-    approx("coordinator cop k=0 (legacy)", co0.cop, 4.4668)
-    approx("coordinator cop k=7",          co7.cop, 4.7696)
-
-    # calculate_cop honours the passed-in source_temp (colder loop -> bigger
-    # lift -> lower COP for the same modulation/T_gen than the 12.5 default)
-    cop = const.calculate_cop
-    warm_loop   = cop(15, 30.0, 16.5)       # v0.3.1 default source, lift=13.5
-    colder_loop = cop(15, 30.0, 9.0)        # source_temp=9.0, lift=21.0
-    expect("colder source -> lower COP for same lift-independent inputs",
-           colder_loop < warm_loop)
 
     # brine_pump_kw / heating_pump_kw / standby_kw: default, override,
     # garbage, negative -> all clamp to >= 0
@@ -1361,7 +1310,7 @@ def test_v052_stuck_opmsg_and_load():
     # -- load term: unchanged at minimum modulation, higher at high load
     k = const.MODEL_LOAD_K
     lo = const.model_elec_kw(30, 30.0, 16.5)
-    expect(f"load term zero at 30 % ({lo:.3f} kW)", abs(lo - 1.049) < 0.01)
+    expect(f"load term zero at 30 % ({lo:.3f} kW)", abs(lo - 1.080) < 0.01)   # v0.5.5: 1.049 x 1.03
     hi = const.model_elec_kw(70, 38.0, 16.5)
     expect(f"70 % / 38 C ~2.8-3.0 kW (metered 2.80 at 60-80 %): {hi:.2f}", 2.6 < hi < 3.1)
     expect("load constant as fitted", abs(k - 0.70) < 1e-9)
@@ -1622,6 +1571,142 @@ def test_v054_hp_power():
            and d["model_modulation"] == 55.0 and d["input_age_s"]["30"] == 0.0)
 
 
+def test_v055_brine_and_heating_pump():
+    print("== v0.5.5 brine sensor, calibration, heating pump in pauses ==")
+    from datetime import datetime, timedelta, timezone
+    HP, TG, HC = const.DP_HP_POWER, const.DP_HEAT_GEN, const.DP_STATUS_HC
+    ENT = "sensor.test_brine_in"
+
+    # -- calibration: +3 % against the v0.5.4 constant
+    expect("MODEL_ETA is 0.795 / 1.03", abs(const.MODEL_ETA - 0.795 / 1.03) < 5e-4)
+
+    # -- correction function
+    f = const.brine_correction_k
+    expect("at the reference: 0", f(const.BRINE_REF_C) == 0.0)
+    expect("warmer brine: 0 (one-sided)", f(16.5) == 0.0)
+    expect("3 K colder: -3", abs(f(8.5) + 3.0) < 1e-9)
+    expect("capped", f(-9.0) == -const.BRINE_MAX_CORRECTION_K)
+    r = const.model_elec_kw(30, 36, 13.5) / const.model_elec_kw(30, 36, 16.5) - 1
+    expect("3 K colder -> +6..8 % power", 0.06 < r < 0.08)
+
+    class St:
+        def __init__(self, v, unit="°C", age=0.0):
+            self.state = v
+            self.attributes = {"unit_of_measurement": unit}
+            self.last_reported = datetime.now(timezone.utc) - timedelta(seconds=age)
+    class Clock:
+        t = 50000.0
+    def mk(opts=None):
+        co = _co_with_options({const.CONF_BRINE_ENTITY: ENT} if opts is None else opts)
+        table = {}
+        co.hass = types.SimpleNamespace(
+            states=types.SimpleNamespace(get=table.get))
+        co._now = lambda: Clock.t
+        return co, table
+    def run(co, seconds, mod=30, tg=36.0):
+        """frames every 60 s"""
+        for _ in range(int(seconds // 60)):
+            Clock.t += 60
+            co._update_dp(TG, tg); co._update_dp(HP, mod)
+
+    # -- no sensor configured: identical to the plain model, hass never read
+    for opts in ({}, {const.CONF_BRINE_ENTITY: None}, {const.CONF_BRINE_ENTITY: ""}):
+        co, tb = mk(opts); co.hass = None
+        run(co, 1200)
+        expect(f"no sensor ({opts}) -> plain model",
+               co.brine_used_c is None and co.brine_correction_k == 0.0
+               and co.heat_pump_total_kw == const.model_elec_kw(30, 36.0, 16.5))
+
+    # -- settling: nothing before 10 min, then live
+    co, tb = mk(); tb[ENT] = St("8.5")
+    run(co, 540)
+    expect("first 10 min: not used yet", co.brine_used_c is None)
+    run(co, 180)
+    expect("after 10 min: used", co.brine_used_c == 8.5 and co.brine_correction_k == -3.0)
+    approx("power uses the shifted anchor", co.heat_pump_total_kw,
+           const.model_elec_kw(30, 36.0, 13.5), 1e-9)
+    approx("uncorrected value available", co.heat_pump_total_uncorrected_kw,
+           const.model_elec_kw(30, 36.0, 16.5), 1e-9)
+    cold = co.cop
+    plain, _ = mk({}); run(plain, 60)
+    expect("colder brine lowers the COP", cold < plain.cop)
+
+    # -- pause: probe drifts to room temperature, must not be taken over
+    co._update_dp(HP, 0)
+    tb[ENT] = St("15.5"); run(co, 3600, mod=0)
+    expect("pause: drift ignored, last settled value held", co.brine_used_c == 8.5)
+    expect("off -> 0 kW", co.heat_pump_total_kw == 0.0
+           and co.heat_pump_total_uncorrected_kw == 0.0)
+    run(co, 300)
+    expect("restart: first minutes still use the held value", co.brine_used_c == 8.5)
+    tb[ENT] = St("8.0"); run(co, 420)
+    expect("settled again -> new value", co.brine_used_c == 8.0)
+
+    # -- failures: hold, then expire
+    for label, st in (("unavailable", St("unavailable")), ("unknown", St("unknown")),
+                      ("nan", St("nan")), ("frozen", St("3.0", age=const.BRINE_STALE_S + 60)),
+                      ("implausible high", St("85.0")), ("implausible low", St("-127")),
+                      ("entity missing", None)):
+        tb[ENT] = st; run(co, 120)
+        expect(f"{label}: last good value held", co.brine_used_c == 8.0)
+    Clock.t += const.BRINE_HOLD_S + 60
+    expect("held value expires after 24 h", co.brine_used_c is None
+           and co.brine_correction_k == 0.0)
+    tb[ENT] = St("47.3", unit="°F"); run(co, 900)
+    approx("Fahrenheit sensor converted", co.brine_used_c, 8.5, 0.01)
+
+    # -- reconnect: settle again, value held
+    co._set_connected(True); co._set_connected(False); co._set_connected(True)
+    tb[ENT] = St("15.0"); run(co, 300)
+    approx("after a reconnect: settle again", co.brine_used_c, 8.5, 0.01)
+
+    # -- health index input stays the constant anchor
+    expect("source_temp_c is not shifted", co.source_temp_c == 16.5)
+
+    # -- heating pump in compressor pauses
+    co, _ = mk({})
+    expect("nothing seen -> None", co.heating_pump_active is None)
+    co._update_dp(HP, 0); co._update_dp(HC, 1)
+    expect("pause with demand: heating pump on, brine pump off",
+           co.heating_pump_active is True and co.pumps_active is False)
+    for v in (0, 4):
+        co._update_dp(HC, v)
+        expect(f"circuit status {v}, compressor off -> off", co.heating_pump_active is False)
+    co._update_dp(HC, 9)
+    expect("passive cooling unchanged: both pumps", co.heating_pump_active is True
+           and co.pumps_active is True)
+    co._update_dp(HC, 0); co._update_dp(HP, 40)
+    expect("compressor on: both pumps", co.heating_pump_active is True
+           and co.pumps_active is True)
+
+    # -- Total Electrical Power: pause counts pump + standby only; a run equals
+    #    model + standby (pumps not counted twice)
+    from hoval_can import sensor as S
+    def total(co):
+        o = object.__new__(S.HovalTotalElecPowerSensor)
+        o._coord = co; o.async_write_ha_state = lambda: None
+        o._update(); return o._attr_native_value
+    def energy_kw(co):
+        o = object.__new__(S.HovalTotalElecEnergySensor)
+        o._coord = co; return round(o._current_kw(), 3)
+    co, _ = mk({const.CONF_HEATING_PUMP_POWER: 40.0, const.CONF_BRINE_PUMP_POWER: 40.0,
+                const.CONF_STANDBY_POWER: 24.0})
+    co._update_dp(TG, 36.0); co._update_dp(HC, 1); co._update_dp(HP, 0)
+    expect("pause total = 40 + 24 W", total(co) == 0.064 and energy_kw(co) == 0.064)
+    co._update_dp(HP, 30)
+    exp = round(const.model_elec_kw(30, 36.0, 16.5) + 0.024, 3)
+    expect("run total = model + standby", total(co) == exp and energy_kw(co) == exp)
+    co._update_dp(HC, 0); co._update_dp(HP, 0)
+    expect("no demand: standby only", total(co) == 0.024)
+
+    # -- diagnostics
+    d = co.diagnostics_snapshot()
+    expect("diagnostics carry the new values",
+           {"brine_used_c", "brine_correction_k", "heating_pump_active",
+            "heat_pump_total_uncorrected_kw"} <= set(d["derived"])
+           and "brine_temp_entity" in d["options"])
+
+
 def main():
     test_cop()
     test_decode()
@@ -1642,6 +1727,7 @@ def main():
     test_v052_stuck_opmsg_and_load()
     test_v053_freshness()
     test_v054_hp_power()
+    test_v055_brine_and_heating_pump()
     print()
     print("RESULT:", "ALL PASS" if not _fails else f"{len(_fails)} FAIL: {_fails}")
     sys.exit(1 if _fails else 0)

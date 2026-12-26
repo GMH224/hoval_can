@@ -1,7 +1,7 @@
 # CLAUDE.md — Hoval CAN Integration Developer Context
 
-Version 0.5.4. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
-Minimum Home Assistant: 2025.12. Baseline validated against HA 2026.9.
+Version 0.5.5. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
+Minimum Home Assistant: 2026.11. Verified in a real HA 2026.12.3 core.
 Read-only. TCP port 3113, proprietary CAN-BUS stream.
 Reference installation: Hoval UltraSource T comfort (13), B0/W35 13.3 kW,
 ground-source borehole (no CAN datapoint for brine temp). Installation- and
@@ -9,7 +9,7 @@ household-specific facts live in CONFIDENTIAL.md — never committed (.gitignore
 
 ---
 
-## v0.5.0–0.5.4 electrical model (supersedes "Dynamic COP" for all energy values)
+## v0.5.0–0.5.5 electrical model (supersedes "Dynamic COP" for all energy values)
 
 Calibrated against a reference electricity meter; see README changelog v0.5.0
 and CONFIDENTIAL.md (data sources, entity names, dates).
@@ -19,10 +19,23 @@ and CONFIDENTIAL.md (data sources, entity names, dates).
   `onoff_source` = `heat_pump_power`, diagnostic `model_modulation`. Not
   persistent. Else the v0.5.3 chain below. Field poll set since the app
   setpoint change: 20053 never, T_gen and 20052 every 15–30 min.
-- Model (incl. pumps!) reads ~6 % low in cold weather, worse at higher T_gen
-  (brine colder than 16.5 °C). Refit waits for measured brine. NOTE:
-  `model_elec_kw` already INCLUDES the pumps — never add 80 W on top in
-  analyses (an analysis step did once).
+- v0.5.5 calibration: `MODEL_ETA` 0.772 (= 0.795/1.03). `model_elec_kw` INCLUDES
+  the pumps — never add them on top in analyses. Metering method that works:
+  median house load before AND after a run, interpolated, + ~50 W heating pump
+  (it runs through the pauses, so the baseline hides it). A 30th-percentile
+  baseline makes the heat pump look ~75 W too big (source of the withdrawn
+  "6 % low" finding, AUDIT_v0.5.4 F-03).
+- v0.5.5 brine sensor (`CONF_BRINE_ENTITY`, optional): anchor shift
+  `brine_correction_k` = min(0, brine − `BRINE_REF_C` 11.5), cap −8 K.
+  `source_temp_c` (16.5) is an ANCHOR, not a temperature: never put the real
+  brine there (+5…10 %). One-sided because autumn brine (~13) needed nothing.
+  Taken in `_update_brine` on model input frames after `BRINE_SETTLE_S` of
+  running; held `BRINE_HOLD_S`; frozen check uses `last_reported`. Slope is
+  physics only → check with cold brine (attribute
+  `total_without_brine_correction_kw`; attributes are not in HA CSV exports,
+  recompute offline from the raw sensors).
+- v0.5.5 heating pump: `heating_pump_active` = `pumps_active` or DpId 2051 == 1.
+  Status 4 shows no pump step → not counted.
 - On/off (v0.5.3, `heat_pump_active`): ONLY FRESH EVIDENCE. `_rx_at[dp]` = receive
   time of every frame (changed or not; clock `_now`, cleared on disconnect).
   20053 fresh (≤ `OPMSG_FRESH_S` 300 s; restored value gets that grace after
@@ -62,11 +75,9 @@ and CONFIDENTIAL.md (data sources, entity names, dates).
 - `PARALLEL_UPDATES = 0` on sensor + binary_sensor (push / in-memory polls).
 - Parser: `HovalSensorDescription.source=(fg, fn)` filters colliding DpIds
   (group field = fg<<8 | fn; LE frames mask 0x8000).
-- Open: η/Δ/k_load are jointly fitted with a fixed source temperature —
-  recalibrate with a cold-spell export plus measured brine in/out (December):
-  same method, minute series of metered load vs. runs, fresh-poll points
-  for the fit. Replay harness: feed history events through `_update_dp`
-  with an injected `co._now`; emulate restarts via `_set_connected(False)`.
+- Open: slope of the brine correction and frost behaviour — next export with
+  cold brine. Replay harness: feed history events through `_update_dp` with an
+  injected `co._now`; emulate restarts via `_set_connected(False)`.
 - Bus facts (passive capture, reference installation): 23002/23003/84/85 never requested
   by the gateway → unavailable passively; 29051/20052 polled every ~15 min;
   7, 2053, 20053 every ~75 s; Hoval 23009 read ~1/3 below the meter.
@@ -118,80 +129,26 @@ Modbus register ≠ DatapointId (different address spaces). E.g. Modbus reg 1948
 
 ---
 
-## Dynamic COP (const.py :: calculate_cop)
+## COP (v0.5.5)
 
-### Formula (v0.3.1: approach-k + blended regimes)
-```python
-def calculate_cop(modulation, heat_gen_temp,
-                  source_temp=COP_SOURCE_TEMP,          # option default 16.5
-                  approach_k=DEFAULT_APPROACH_K_C):     # option default 7.0
-    if modulation <= 1.0 or heat_gen_temp <= source_temp:
-        return 0.0
-    k = max(0.0, approach_k)
-    lift_eff = (heat_gen_temp - source_temp) + k
-    cop_sh  = _cop_base_sh(modulation)  * ((17.5 + k) / lift_eff)
-    cop_dhw = _cop_base_dhw(modulation) * ((39.5 + k) / lift_eff)
-    if heat_gen_temp <= 38.0:   cop = cop_sh
-    elif heat_gen_temp >= 42.0: cop = cop_dhw
-    else:                       # linear blend, weight (t-38)/4 toward DHW
-        w = (heat_gen_temp - 38.0) / 4.0
-        cop = (1 - w) * cop_sh + w * cop_dhw
-    return max(1.0, min(8.5, round(cop, 4)))
-```
-`_cop_base_sh`: 0.5833·m (m<12) | 7.0 (12≤m≤22) | 7.988−0.0449·m (m>22)
-`_cop_base_dhw`: 4.626−0.0417·m (m≤33) | 3.679−0.0130·m (≤60) | 3.500−0.0100·m
-
-**Approach term k** (v0.3.1): added to reference AND actual lift →
-calibration anchors (lift 17.5 SH / 39.5 DHW) are k-invariant; k=0
-reproduces the pre-v0.3.1 bare-lift formula exactly. Physically: the
-refrigerant works between ~T_source−approach and ~T_gen+approach, so real
-COP saturates at small lifts instead of diverging. Without k, source 16.5 °C
-+ floor-heating flow temps pin the COP at the 8.5 clamp all heating season.
-**k is the calibration knob vs. the DpId 23009 hardware counter**:
-±1 °C ≈ ∓2-3 % on SH electricity, ∓1 % on DHW.
-
-**Blend 38-42 °C** (v0.3.1): removes the ~16-19 % electrical-power step the
-hard 40 °C split produced mid-DHW-charge. Cosmetic for totals.
-
-### Constants to recalibrate (all in const.py)
-```python
-COP_SOURCE_TEMP     = DEFAULT_SOURCE_TEMP_C  # 16.5 °C (v0.3.1 — measured on
-                                             # the brine gauge during a DHW
-                                             # charge; ~15 expected
-                                             # in winter). Fallback only —
-                                             # normally the CONF_SOURCE_TEMP
-                                             # option is passed in.
-DEFAULT_APPROACH_K_C = 7.0   # CONF_APPROACH_K option default (0-15)
-COP_SH_LIFT_REF     = 17.5   # °C — SH reference lift  (t_gen_ref=30 @ src 12.5)
-COP_DHW_LIFT_REF    = 39.5   # °C — DHW reference lift (t_gen_ref=52 @ src 12.5)
-COP_SH_MAX_TGEN     = 40.0   # °C — nominal split (blend centre)
-COP_BLEND_LOW_TGEN  = 38.0   # °C — pure SH below
-COP_BLEND_HIGH_TGEN = 42.0   # °C — pure DHW above
-COP_CLAMP_MIN, COP_CLAMP_MAX = 1.0, 8.5
-```
-Piecewise coefficients live in `_cop_base_sh` / `_cop_base_dhw` — edit to
-recalibrate. **Do NOT refit them before k and source_temp are settled** (they
-were calibrated from data where modulation and lift are correlated; refitting
-against uncorrected residuals fits noise).
-
-### Validation points
-At the anchors with explicit src=12.5 (k-invariant): SH t=30: m=12-22 → 7.0;
-m=33 → 6.51; m=50 → 5.74. DHW t=52: m=33 → 3.25; m=100 → 2.50.
-Legacy k=0 off-anchor: SH t=35 m=50 → 4.4668; DHW t=45 m=50 → 3.6814.
-Defaults (src=16.5, k=7): SH t=30 m=30 → 7.9368; DHW t=52 m=50 → 3.3141.
-Blend m=50: t=38 → 4.3293; t=40 → 4.0805; t=42 → 3.8589 (monotone).
+`coordinator.cop` = `const.model_heat_kw(mod, t_gen)` / `heat_pump_total_kw`.
+`HEAT_*` = linear fit of DpId 29051 on fresh polls. Raw 29051 is unusable live
+(15-min polls, holds after stops; averaging it over runs also reads low because
+the first minutes carry the previous 0). `calculate_cop`, its `COP_*` constants
+and `CONF_APPROACH_K` were removed. `MODEL_Q_*` is NOT the heat output, only a
+shape term of the electrical fit. Tank balance: 29051 maybe 10–15 % optimistic.
 
 ### Entity subscriptions for COP-dependent sensors
 | Sensor | Subscribes to |
 |--------|--------------|
-| HovalDynamicCOPSensor | dp_20052, dp_7 |
+| HovalDynamicCOPSensor | MODEL_INPUT_DPIDS |
 | HovalHeatPumpElecPowerSensor | MODEL_INPUT_DPIDS (v0.5.0) |
 | HovalHeatPumpElecEnergySensor | MODEL_INPUT_DPIDS + 60 s committing tick |
-| HovalBrinePumpPowerSensor | dp_20052, dp_20053, cooling_signal |
-| HovalHeatingPumpPowerSensor | dp_20052, dp_20053, cooling_signal |
+| HovalBrinePumpPowerSensor | dp_20052, dp_20053, dp_30, cooling_signal |
+| HovalHeatingPumpPowerSensor | dp_20052, dp_20053, dp_30, dp_2051, cooling_signal |
 | HovalStandbyPowerSensor | connection_signal only (constant value) |
-| HovalTotalElecPowerSensor | MODEL_INPUT_DPIDS, heater_signal, cooling_signal |
-| HovalTotalElecEnergySensor | MODEL_INPUT_DPIDS, heater_signal, cooling_signal + 60 s committing tick |
+| HovalTotalElecPowerSensor | MODEL_INPUT_DPIDS, dp_2051, heater_signal, cooling_signal |
+| HovalTotalElecEnergySensor | MODEL_INPUT_DPIDS, dp_2051, heater_signal, cooling_signal + 60 s committing tick |
 
 ---
 
@@ -208,6 +165,7 @@ MODEL_INPUT_DPIDS update. Rated power from `entry.options["heater_power_kw"]`
 
 ```python
 heat_pump_active  # bool|None: modulation > COMPRESSOR_RUNNING_MODULATION; None until dp_20052 seen
+heating_pump_active  # v0.5.5: pumps_active OR heating demand (2051 == 1)
 pumps_active      # bool|None: heat_pump_active OR passive_cooling_on; None only if BOTH unseen
 brine_pump_kw     # options: CONF_BRINE_PUMP_POWER, default 30 W -> kW
 heating_pump_kw   # options: CONF_HEATING_PUMP_POWER, default 20 W -> kW
@@ -404,13 +362,7 @@ strings.json / translations/en.json   Options UI (7 fields as of v0.3.1)
    it's the same high-efficiency pump class as the heating-circuit pump, but
    the exact figure hasn't been independently measured on this installation;
    update `CONF_BRINE_PUMP_POWER` once confirmed.
-8. **Approach-k calibration (v0.3.1)** — `CONF_APPROACH_K` (default 7.0 °C)
-   is a physically-motivated estimate, not yet calibrated. Compare weekly
-   deltas of Total Electrical Energy vs. the DpId 23009 hardware counter,
-   ideally one DHW-dominated and one SH-dominated week: raise k if the
-   integration over-reads, lower if it under-reads (±1 °C ≈ ∓2-3 % SH, ∓1 %
-   DHW). Do not refit the `_cop_base_*` coefficients before k and
-   source_temp are settled.
+8. ~~**Approach-k calibration**~~ — option removed in v0.5.5
 9. **Stale-restore integration window** — restored (persisted) nonzero
    `current_heating_power`/`compressor_modulation` can integrate phantom
    compressor energy after a restart if the compressor stopped while HA was
@@ -428,7 +380,7 @@ strings.json / translations/en.json   Options UI (7 fields as of v0.3.1)
 
 ## Tests
 `python3 tests/run_all.py` runs all five suites (one subprocess each, since
-every suite installs its own `sys.modules` HA stubs). 449 checks (v0.5.4), exit 0 == pass.
+every suite installs its own `sys.modules` HA stubs). 478 checks (v0.5.5), exit 0 == pass.
 Individually: `test_protocol`, `test_health`, `test_thread_safety`,
 `test_config_flow`, `test_lifecycle`. All standalone (stub HA, including a
 functional in-memory `Store` stub); only `voluptuous` is required, for the

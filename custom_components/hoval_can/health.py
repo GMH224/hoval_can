@@ -19,7 +19,7 @@ Layout — two layers, deliberately separated:
                  health entities update.
 
 Why the synthetic COP is NOT an input (the v0.3.1-era design error this
-module corrects): calculate_cop() is a piecewise model of modulation and
+module corrects): the displayed COP is a model of modulation and
 temperatures — it contains no measured electrical quantity. A Gütegrad
 built on it divides one temperature model by another and cannot move when
 the machine actually degrades. Here PF(day) = measured thermal energy
