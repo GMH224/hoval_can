@@ -53,8 +53,14 @@ async def async_get_config_entry_diagnostics(
         else {"error": "monthly tracker not loaded"}
     )
 
+    calibration_tracker = getattr(coord, "calibration_tracker", None)
+    calibration: dict[str, Any] = (
+        calibration_tracker.snapshot() if calibration_tracker is not None
+        else {"mode": "off, no house load sensor selected"}
+    )
+
     return async_redact_data(
         {"entry": entry_info, "coordinator": snapshot, "health": health,
-         "monthly": monthly},
+         "monthly": monthly, "calibration": calibration},
         TO_REDACT,
     )

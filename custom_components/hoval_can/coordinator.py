@@ -22,7 +22,8 @@ from .const import (
     CONF_HEATER_POWER, DEFAULT_HEATER_POWER_KW, DEFAULT_PORT,
     CONF_COOLING_POWER, DEFAULT_COOLING_POWER_W,
     CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C,
-    CONF_BRINE_ENTITY, CONF_BRINE_OUT_ENTITY, BRINE_SETTLE_S, BRINE_STALE_S, BRINE_HOLD_S,
+    CONF_BRINE_ENTITY, CONF_BRINE_OUT_ENTITY, CONF_HOUSE_ENTITY, CONF_SOLAR_ENTITY,
+    BRINE_SETTLE_S, BRINE_STALE_S, BRINE_HOLD_S,
     BRINE_MIN_VALID_C, BRINE_MAX_VALID_C,
     CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W,
     CONF_HEATING_PUMP_POWER, DEFAULT_HEATING_PUMP_POWER_W,
@@ -229,6 +230,36 @@ class HovalCANCoordinator:
         """Configured brine outlet sensor (v0.5.6), None when not used."""
         ent = self._entry.options.get(CONF_BRINE_OUT_ENTITY)
         return ent if isinstance(ent, str) and ent else None
+
+    @property
+    def house_entity_id(self) -> str | None:
+        """Configured house load sensor (v0.5.7), None = no calibration."""
+        ent = self._entry.options.get(CONF_HOUSE_ENTITY)
+        return ent if isinstance(ent, str) and ent else None
+
+    @property
+    def solar_entity_id(self) -> str | None:
+        """Configured panel power sensor (v0.5.7), None when not used."""
+        ent = self._entry.options.get(CONF_SOLAR_ENTITY)
+        return ent if isinstance(ent, str) and ent else None
+
+    def read_power_kw(self, ent: str | None, max_age_s: float | None = None) -> float | None:
+        """Power sensor (W or kW) in kW; None if missing, silent for longer
+        than max_age_s, or in another unit."""
+        state = self.hass.states.get(ent) if ent else None
+        if state is None:
+            return None
+        try:
+            value = float(state.state)
+        except (TypeError, ValueError):
+            return None
+        factor = {"W": 0.001, "kW": 1.0}.get(state.attributes.get("unit_of_measurement"))
+        if factor is None or value != value or abs(value) == float("inf"):
+            return None
+        if (max_age_s is not None
+                and time.time() - state.last_reported.timestamp() > max_age_s):
+            return None
+        return value * factor
 
     def read_brine_in_c(self) -> float | None:
         """Current inlet reading, not necessarily settled (see brine_settled)."""
@@ -485,6 +516,15 @@ class HovalCANCoordinator:
         next 15-min poll); DHW derives it from T_gen via the observed
         controller curve, because it falls continuously between polls.
         0 when the compressor is off; None while on/off is unknown."""
+        kw = self.heat_pump_reference_kw
+        if not kw:
+            return kw                   # None = unknown, 0.0 = off
+        return kw * self.calibration_factor
+
+    @property
+    def heat_pump_reference_kw(self) -> float | None:
+        """Model power without the automatic correction (v0.5.7). The house
+        meter is always compared with this value, see calibration.py."""
         active = self.heat_pump_active
         if active is None:
             return None
@@ -495,9 +535,17 @@ class HovalCANCoordinator:
                              self.source_temp_c + self.brine_correction_k)
 
     @property
+    def calibration_factor(self) -> float:
+        """Automatic correction right now (v0.5.7). Exactly 1.0 in watch mode."""
+        tracker = getattr(self, "calibration_tracker", None)
+        if tracker is None or not tracker.correcting:
+            return 1.0
+        return tracker.factor(self.compressor_on_dhw, self._model_inputs()[0])
+
+    @property
     def heat_pump_total_uncorrected_kw(self) -> float | None:
-        """heat_pump_total_kw without the brine correction (v0.5.5), so the
-        correction can be judged against a meter. Attribute / diagnostics."""
+        """Model power without the brine and the automatic correction, so both
+        can be judged against a meter. Attribute / diagnostics (v0.5.5)."""
         active = self.heat_pump_active
         if active is None:
             return None
@@ -750,6 +798,8 @@ class HovalCANCoordinator:
                 "standby_power_w": round(self.standby_kw * 1000.0, 1),
                 "brine_temp_entity": self.brine_entity_id,
                 "brine_out_temp_entity": self.brine_out_entity_id,
+                "house_power_entity": self.house_entity_id,
+                "solar_power_entity": self.solar_entity_id,
             },
             "derived": {
                 "cop": self.cop,
@@ -776,6 +826,8 @@ class HovalCANCoordinator:
                 "heating_pump_active": self.heating_pump_active,
                 "brine_used_c": self.brine_used_c,
                 "brine_correction_k": self.brine_correction_k,
+                "heat_pump_reference_kw": self.heat_pump_reference_kw,
+                "calibration_factor": round(self.calibration_factor, 5),
                 "heat_pump_total_uncorrected_kw":
                     self.heat_pump_total_uncorrected_kw,
             },

@@ -12,7 +12,9 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import callback
-from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
+from homeassistant.helpers.selector import (
+    BooleanSelector, EntitySelector, EntitySelectorConfig,
+)
 
 from .const import (
     CONF_HEATER_POWER, DEFAULT_HEATER_POWER_KW,
@@ -21,6 +23,7 @@ from .const import (
     CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C,
     SOURCE_TEMP_MAX, SOURCE_TEMP_MIN,
     CONF_BRINE_ENTITY, CONF_BRINE_OUT_ENTITY,
+    CONF_HOUSE_ENTITY, CONF_SOLAR_ENTITY, CONF_AUTO_CORRECTION, CONF_MINUTE_LOG,
     CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W,
     BRINE_PUMP_POWER_MAX, BRINE_PUMP_POWER_MIN,
     CONF_HEATING_PUMP_POWER, DEFAULT_HEATING_PUMP_POWER_W,
@@ -92,10 +95,19 @@ class HovalCANConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
 
+_TEMPERATURE = {"domain": "sensor", "device_class": "temperature"}
+# By unit, not device class: some meter integrations do not set the class.
+_POWER = {"domain": "sensor", "unit_of_measurement": ["W", "kW"]}
+
+
 class HovalCANOptionsFlow(OptionsFlowWithReload):
-    """Options: electric heater rated power, passive-cooling pump power,
-    model source temperature, optional brine inlet sensor (v0.5.5),
-    brine/heating pump power, and standby power.
+    """Options in two pages (v0.5.7).
+
+    init     powers of heater, pumps and electronics, model source temperature
+    sensors  optional sensors from Home Assistant and the calibration switches
+
+    Everything is saved together at the end of page 2; leaving the dialog
+    earlier changes nothing.
 
     Subclasses OptionsFlowWithReload: Home Assistant reloads the entry
     itself once the options change, so the integration must not also register
@@ -103,77 +115,73 @@ class HovalCANOptionsFlow(OptionsFlowWithReload):
     HA 2026.12).
     """
 
+    _page1: dict[str, Any]
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            self._page1 = user_input
+            return await self.async_step_sensors()
 
         opts = self.config_entry.options
-        current_heater = float(
-            opts.get(CONF_HEATER_POWER, DEFAULT_HEATER_POWER_KW)
-        )
-        current_cooling = float(
-            opts.get(CONF_COOLING_POWER, DEFAULT_COOLING_POWER_W)
-        )
-        current_source_temp = float(
-            opts.get(CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C)
-        )
-        current_brine_entity = opts.get(CONF_BRINE_ENTITY)
-        current_brine_out = opts.get(CONF_BRINE_OUT_ENTITY)
-        current_brine_pump = float(
-            opts.get(CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W)
-        )
-        current_heating_pump = float(
-            opts.get(CONF_HEATING_PUMP_POWER, DEFAULT_HEATING_PUMP_POWER_W)
-        )
-        current_standby = float(
-            opts.get(CONF_STANDBY_POWER, DEFAULT_STANDBY_POWER_W)
-        )
-        # All fields are present in the schema so that saving one does not
-        # drop the others (async_create_entry replaces the whole options dict).
+
+        def number(key: str, default: float, low: float, high: float) -> dict:
+            return {vol.Required(key, default=float(opts.get(key, default))):
+                    vol.All(vol.Coerce(float), vol.Range(min=low, max=high))}
+
         schema = vol.Schema({
-            vol.Required(CONF_HEATER_POWER, default=current_heater): vol.All(
-                vol.Coerce(float),
-                vol.Range(min=HEATER_POWER_MIN, max=HEATER_POWER_MAX),
-            ),
-            vol.Required(CONF_COOLING_POWER, default=current_cooling): vol.All(
-                vol.Coerce(float),
-                vol.Range(min=COOLING_POWER_MIN, max=COOLING_POWER_MAX),
-            ),
-            vol.Required(CONF_SOURCE_TEMP, default=current_source_temp): vol.All(
-                vol.Coerce(float),
-                vol.Range(min=SOURCE_TEMP_MIN, max=SOURCE_TEMP_MAX),
-            ),
+            **number(CONF_HEATER_POWER, DEFAULT_HEATER_POWER_KW,
+                     HEATER_POWER_MIN, HEATER_POWER_MAX),
+            **number(CONF_COOLING_POWER, DEFAULT_COOLING_POWER_W,
+                     COOLING_POWER_MIN, COOLING_POWER_MAX),
+            **number(CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C,
+                     SOURCE_TEMP_MIN, SOURCE_TEMP_MAX),
+            **number(CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W,
+                     BRINE_PUMP_POWER_MIN, BRINE_PUMP_POWER_MAX),
+            **number(CONF_HEATING_PUMP_POWER, DEFAULT_HEATING_PUMP_POWER_W,
+                     HEATING_PUMP_POWER_MIN, HEATING_PUMP_POWER_MAX),
+            **number(CONF_STANDBY_POWER, DEFAULT_STANDBY_POWER_W,
+                     STANDBY_POWER_MIN, STANDBY_POWER_MAX),
+        })
+        return self.async_show_form(
+            step_id="init", data_schema=schema, last_step=False)
+
+    async def async_step_sensors(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if (user_input.get(CONF_AUTO_CORRECTION)
+                    and not user_input.get(CONF_HOUSE_ENTITY)):
+                errors[CONF_AUTO_CORRECTION] = "house_sensor_needed"
+            elif (user_input.get(CONF_HOUSE_ENTITY)
+                    and user_input.get(CONF_HOUSE_ENTITY) == user_input.get(CONF_SOLAR_ENTITY)):
+                errors[CONF_SOLAR_ENTITY] = "same_sensor"
+            else:
+                # The whole options dict is replaced, so both pages go in.
+                return self.async_create_entry(
+                    title="", data={**self._page1, **user_input})
+
+        now = self.config_entry.options if user_input is None else user_input
+
+        def entity(key: str, kind: dict) -> dict:
             # suggested_value, not default: a default would come back when the
             # field is cleared, so the sensor could never be removed again.
-            vol.Optional(
-                CONF_BRINE_ENTITY,
-                description=({"suggested_value": current_brine_entity}
-                             if current_brine_entity else None),
-            ): EntitySelector(
-                EntitySelectorConfig(domain="sensor", device_class="temperature")
-            ),
-            vol.Optional(
-                CONF_BRINE_OUT_ENTITY,
-                description=({"suggested_value": current_brine_out}
-                             if current_brine_out else None),
-            ): EntitySelector(
-                EntitySelectorConfig(domain="sensor", device_class="temperature")
-            ),
-            vol.Required(CONF_BRINE_PUMP_POWER, default=current_brine_pump): vol.All(
-                vol.Coerce(float),
-                vol.Range(min=BRINE_PUMP_POWER_MIN, max=BRINE_PUMP_POWER_MAX),
-            ),
-            vol.Required(
-                CONF_HEATING_PUMP_POWER, default=current_heating_pump
-            ): vol.All(
-                vol.Coerce(float),
-                vol.Range(min=HEATING_PUMP_POWER_MIN, max=HEATING_PUMP_POWER_MAX),
-            ),
-            vol.Required(CONF_STANDBY_POWER, default=current_standby): vol.All(
-                vol.Coerce(float),
-                vol.Range(min=STANDBY_POWER_MIN, max=STANDBY_POWER_MAX),
-            ),
+            stored = now.get(key)
+            return {vol.Optional(
+                key, description={"suggested_value": stored} if stored else None,
+            ): EntitySelector(EntitySelectorConfig(filter=[kind]))}
+
+        schema = vol.Schema({
+            **entity(CONF_BRINE_ENTITY, _TEMPERATURE),
+            **entity(CONF_BRINE_OUT_ENTITY, _TEMPERATURE),
+            **entity(CONF_HOUSE_ENTITY, _POWER),
+            **entity(CONF_SOLAR_ENTITY, _POWER),
+            vol.Required(CONF_MINUTE_LOG,
+                         default=bool(now.get(CONF_MINUTE_LOG, True))): BooleanSelector(),
+            vol.Required(CONF_AUTO_CORRECTION,
+                         default=bool(now.get(CONF_AUTO_CORRECTION, False))): BooleanSelector(),
         })
-        return self.async_show_form(step_id="init", data_schema=schema)
+        return self.async_show_form(
+            step_id="sensors", data_schema=schema, errors=errors, last_step=True)

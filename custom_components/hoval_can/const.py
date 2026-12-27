@@ -159,6 +159,7 @@ COMPRESSOR_RUNNING_MODULATION: float = 1.0   # %
 DP_DHW_ACTUAL      = 4       # Warmwasser-Ist        S16 dec=1 °C
 DP_DHW_SETPOINT    = 1004    # Warmwasser-Soll       S16 dec=1 °C
 DP_STATUS_WW       = 2052    # Status WW             U8  (8 = charging)
+DP_OUTDOOR_TEMP    = 0       # Outdoor Temperature       S16 dec=1 °C
 DP_STATUS_HC       = 2051    # Heating Circuit Status U8 (9 = passive cooling)
 DP_STATUS_HP       = 2053    # Heat Pump Status        U8
 DP_HEAT_GEN        = 7       # Wärmeerzeuger-Ist     S16 dec=1 °C  ← model input
@@ -481,6 +482,11 @@ def monthly_signal(entry_id: str) -> str:
     return f"{DOMAIN}_{entry_id}_monthly"
 
 
+def calibration_signal(entry_id: str) -> str:
+    """Dispatcher signal: calibration results changed (v0.5.7)."""
+    return f"{DOMAIN}_{entry_id}_calibration"
+
+
 # ── Sensor descriptions ───────────────────────────────────────────────────
 @dataclass(frozen=True)
 class HovalSensorDescription:
@@ -667,3 +673,53 @@ MONTHLY_LOW_MODULATION: float     = 35.0      # % limit for the brine difference
 MONTHLY_MIN_COVERAGE_S: float     = 20 * 86400.0
 MONTHLY_MIN_BRINE_S: float        = 5 * 3600.0
 MONTHLY_MIN_ELEC_KWH: float       = 5.0
+
+# ── Calibration against the house meter (v0.5.7, calibration.py) ───────────
+CONF_HOUSE_ENTITY = "house_power_entity"        # total house load incl. heat pump
+CONF_SOLAR_ENTITY = "solar_power_entity"        # panel power, only to skip strong sun
+CONF_AUTO_CORRECTION = "auto_correction"        # off = watch mode
+CONF_MINUTE_LOG = "minute_log"
+CAL_STORE_SUFFIX: str          = "calibration"
+CAL_LOG_DIR: str               = "hoval_can_log"  # in the HA config folder, never in www
+CAL_LOG_FLUSH_S: int           = 600
+CAL_LOG_KEEP_DAYS: int         = 400       # about 13 months
+CAL_LOG_KEEP_DAYS_OFF: int     = 3         # only what the nightly job needs
+CAL_BUFFER_MIN: int            = 3 * 1440  # minutes held for the nightly job
+CAL_NIGHT_HOUR: int            = 23        # local time
+CAL_HOUSE_STALE_S: float       = 600.0     # meter silent → value not used
+CAL_HOUSE_MAX_KW: float        = 60.0      # plausibility window, below 0 is impossible
+# Jump detection and weighting: values of the study of 23 Sep – 26 Dec 2026.
+CAL_EDGE_MIN_KW: float         = 0.6       # smallest usable start/stop
+CAL_SPEED_MIN_KW: float        = 0.25      # smallest usable speed change
+CAL_SPEED_QUIET_KW: float      = 0.12      # model must be steady before and after
+# Starts and stops measured in strong sun read 3–5 % lower than in the dark.
+CAL_MAX_SOLAR_KW: float        = 2.0
+CAL_NOISE_FLOOR_KW: float      = 0.03      # σ = floor + share · min(noise, cap)
+CAL_NOISE_SHARE: float         = 0.5
+CAL_NOISE_CAP_KW: float        = 0.6
+CAL_CLEAN_SHARE: float         = 0.75      # expected share of undisturbed jumps
+CAL_OUTLIER_KW: float          = 0.8       # width of disturbed jumps
+CAL_HIGH_SPEED_PCT: float      = 70.0      # "high speed" deviation refers to this
+CAL_PRIOR: tuple               = (0.05, 0.10, 0.05)  # heating, speed part, hot water
+CAL_BRINE_PRIOR: float         = 0.02      # per K
+CAL_BRINE_SLOPE_RANGE_K: float = 3.0
+CAL_WINDOW_DAYS                = {"heating": 60, "high_speed": 60, "hot_water": 180}
+CAL_JUMP_KEEP_DAYS: int        = 400
+CAL_MIN_JUMPS                  = {"heating": 60, "high_speed": 20, "hot_water": 20}
+CAL_MIN_DAYS: int              = 10        # different days with such jumps
+CAL_UNCERTAINTY_MAX            = {"heating": 0.01, "high_speed": 0.01, "hot_water": 0.015}
+CAL_LIMIT                      = {"heating": 0.05, "high_speed": 0.08, "hot_water": 0.05}
+CAL_MAX_STEP: float            = 0.01      # per month
+CAL_FOLDS: int                 = 5
+# Wear: monthly drift against the reference model.
+WEAR_MIN_MONTHS: int           = 15
+WEAR_MIN_COVERAGE_DAYS: float  = 20.0
+WEAR_CONDITION_NOISE: float    = 0.007     # month-to-month scatter not explained
+WEAR_INFLATION: float          = 2.2       # neighbouring months are not independent
+WEAR_SIGMAS: float             = 2.6
+WEAR_MIN_DRIFT: float          = 0.02      # "watch"
+WEAR_CHECK: float              = 0.05      # "check"
+WEAR_SUDDEN: float             = 0.05
+WEAR_SUDDEN_SIGMAS: float      = 3.5
+WEAR_SUDDEN_MIN_MONTHS: int    = 3
+WEAR_STATUS_OPTIONS            = ("learning", "normal", "watch", "check")

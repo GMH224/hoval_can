@@ -23,10 +23,11 @@ from .const import (
     DOMAIN, PERSISTENT_DPIDS, SENSOR_DESCRIPTIONS,
     DP_MODULATION, DP_THERMAL_POWER, DP_OPMSG, DP_HP_POWER, DP_STATUS_HC,
     MODEL_INPUT_DPIDS,
-    connection_signal, cooling_signal, dp_signal, health_signal, monthly_signal,
+    WEAR_STATUS_OPTIONS, calibration_signal, connection_signal, cooling_signal, dp_signal, health_signal, monthly_signal,
     heater_signal,
 )
 from .coordinator import HovalCANCoordinator, HovalConfigEntry
+from .calibration_tracker import FIGURES as CALIBRATION_FIGURES
 from .monthly import FIGURES
 from .health import HEALTH_STATUS_OPTIONS, STATUS_INSUFF_BASELINE
 
@@ -80,6 +81,13 @@ async def async_setup_entry(
         HovalThroughputSensor(coord, entry),
         HovalFramingErrorRateSensor(coord, entry),
     ]
+    # Calibration (v0.5.7): only with a house load sensor in the options.
+    if getattr(coord, "calibration_tracker", None) is not None:
+        entities += [
+            *(HovalDeviationSensor(coord, entry, fig) for fig in CALIBRATION_FIGURES),
+            HovalCalibrationJumpsSensor(coord, entry),
+            HovalWearStatusSensor(coord, entry),
+        ]
     async_add_entities(entities)
 
 
@@ -1217,6 +1225,112 @@ class HovalMonthlySensor(SensorEntity):
             "current_month_so_far": model.open.values(final=False).get(key),
             "statistic_id": tracker.statistic_id(key),
         }
+
+
+class HovalCalibrationBase(SensorEntity):
+    """Results of the calibration against the house meter (v0.5.7). Updated
+    once a night. No state_class, same reason as HovalMonthlySensor."""
+    _attr_has_entity_name = True
+    _attr_should_poll     = False
+
+    def __init__(self, coord: HovalCANCoordinator, entry: ConfigEntry) -> None:
+        self._tracker = coord.calibration_tracker
+        self._entry = entry
+        self._attr_device_info = _device_info(entry)
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, calibration_signal(self._entry.entry_id), self._update,
+            )
+        )
+
+    @callback
+    def _update(self) -> None:
+        self.async_write_ha_state()
+
+
+class HovalDeviationSensor(HovalCalibrationBase):
+    """House meter minus model in percent, last completed month. Positive =
+    the heat pump used more than calculated. Unknown without enough data."""
+
+    def __init__(self, coord, entry, fig) -> None:
+        super().__init__(coord, entry)
+        self._fig = fig
+        self._kind = fig.key.removeprefix("deviation_")
+        self._attr_unique_id = f"{entry.entry_id}_monthly_{fig.key}"
+        self._attr_name = fig.name
+        self._attr_icon = fig.icon
+        self._attr_native_unit_of_measurement = fig.unit
+        self._attr_suggested_display_precision = fig.decimals
+
+    @property
+    def native_value(self):
+        last = self._tracker.last
+        return last["values"].get(self._fig.key) if last else None
+
+    @property
+    def extra_state_attributes(self):
+        t, k = self._tracker, self._kind
+        last, est = t.last or {}, t.estimate
+
+        def pct(v):
+            return None if v is None or v == float("inf") else round(100 * v, 2)
+
+        return {
+            "month": last.get("month"),
+            "preliminary": pct(est.value[k]),
+            "preliminary_uncertainty": pct(est.error[k]),
+            "preliminary_jumps": est.jumps[k],
+            "preliminary_reliable": est.usable(k),
+            "mode": "correcting" if t.auto else "watching",
+            "applied_correction": pct(t.correction[k]) if t.auto else 0.0,
+            "correction_result": t.reasons.get(k),
+            "statistic_id": t.statistic_id(self._fig.key),
+        }
+
+
+class HovalCalibrationJumpsSensor(HovalCalibrationBase):
+    """Usable starts, stops and speed changes of this month."""
+    _attr_name = "Calibration Jumps This Month"
+    _attr_icon = "mdi:stairs"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coord, entry) -> None:
+        super().__init__(coord, entry)
+        self._attr_unique_id = f"{entry.entry_id}_calibration_jumps"
+
+    @property
+    def native_value(self):
+        return self._tracker.jumps_this_month()["total"]
+
+    @property
+    def extra_state_attributes(self):
+        t = self._tracker
+        n = t.jumps_this_month()
+        n.pop("total")
+        return {**n, "left_out": dict(t.left_out), "last_run": t.last_run,
+                "brine_effect": dict(t.brine)}
+
+
+class HovalWearStatusSensor(HovalCalibrationBase):
+    """learning / normal / watch / check, see calibration.wear_status."""
+    _attr_name = "Wear Status"
+    _attr_icon = "mdi:engine-outline"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(WEAR_STATUS_OPTIONS)
+
+    def __init__(self, coord, entry) -> None:
+        super().__init__(coord, entry)
+        self._attr_unique_id = f"{entry.entry_id}_wear_status"
+
+    @property
+    def native_value(self):
+        return self._tracker.wear["status"]
+
+    @property
+    def extra_state_attributes(self):
+        return {k: v for k, v in self._tracker.wear.items() if k != "status"}
 
 
 class HovalDiagnosticSensor(SensorEntity):

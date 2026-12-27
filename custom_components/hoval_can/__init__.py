@@ -6,6 +6,7 @@ import logging
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
+from .calibration_tracker import CalibrationTracker
 from .coordinator import HovalCANCoordinator, HovalConfigEntry
 from .health import HealthTracker
 from .monthly import MonthlyTracker
@@ -31,6 +32,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: HovalConfigEntry) -> boo
     monthly = MonthlyTracker(hass, entry, coordinator)
     await monthly.async_start()
     coordinator.monthly_tracker = monthly
+    # Calibration against the house meter (v0.5.7): only with a house sensor.
+    if coordinator.house_entity_id is not None:
+        calibration = CalibrationTracker(hass, entry, coordinator)
+        await calibration.async_start()
+        coordinator.calibration_tracker = calibration
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     # Entities are now subscribed to dispatcher signals — replay any state
@@ -58,5 +64,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: HovalConfigEntry) -> bo
         )
         if monthly is not None:
             await monthly.async_stop()
+        calibration: CalibrationTracker | None = getattr(
+            coordinator, "calibration_tracker", None
+        )
+        if calibration is not None:
+            await calibration.async_stop()
         await coordinator.async_stop()
     return unloaded

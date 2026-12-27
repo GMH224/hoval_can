@@ -217,6 +217,47 @@ def last_hour_of(month: str, tz) -> datetime:
     return (nxt - timedelta(hours=1)).replace(tzinfo=tz)
 
 
+def statistic_id(hass: HomeAssistant, entry, key: str) -> str:
+    """hoval_can:monthly_<key>; further heat pumps get their entry id added."""
+    entries = hass.config_entries.async_entries(DOMAIN)
+    first = not entries or entries[0].entry_id == entry.entry_id
+    suffix = "" if first else f"_{entry.entry_id.lower()}"
+    return f"{DOMAIN}:monthly_{key}{suffix}"
+
+
+def write_statistics(hass: HomeAssistant, entry, figures: tuple[Figure, ...],
+                     records: list[dict[str, Any]]) -> bool:
+    """Queue one row per month and figure (also used by the calibration,
+    v0.5.7). False = recorder not available, the caller tries again."""
+    if "recorder" not in hass.config.components:
+        return False
+    try:
+        from homeassistant.components.recorder.models import StatisticMeanType
+        from homeassistant.components.recorder.statistics import (
+            async_add_external_statistics,
+        )
+        tz = dt_util.get_default_time_zone()
+        for fig in figures:
+            rows = [
+                {"start": last_hour_of(r["month"], tz), "mean": v, "min": v, "max": v}
+                for r in records
+                if (v := r["values"].get(fig.key)) is not None
+            ]
+            if rows:
+                async_add_external_statistics(hass, {
+                    "source": DOMAIN,
+                    "statistic_id": statistic_id(hass, entry, fig.key),
+                    "name": f"Hoval {fig.name}",
+                    "unit_of_measurement": fig.unit,
+                    "unit_class": fig.unit_class,
+                    "has_sum": False,
+                    "mean_type": StatisticMeanType.ARITHMETIC,
+                }, rows)
+    except Exception as err:  # noqa: BLE001 — never break sampling
+        _LOGGER.warning("Hoval CAN: could not write monthly statistics (%s)", err)
+    return True
+
+
 class MonthlyTracker:
     """HA glue: samples the coordinator once a minute."""
 
@@ -318,42 +359,10 @@ class MonthlyTracker:
 
     # ── long-term statistics ──────────────────────────────────────────────
     def statistic_id(self, key: str) -> str:
-        """hoval_can:monthly_<key>; further heat pumps get their entry id added."""
-        entries = self.hass.config_entries.async_entries(DOMAIN)
-        first = not entries or entries[0].entry_id == self._entry.entry_id
-        suffix = "" if first else f"_{self._entry.entry_id.lower()}"
-        return f"{DOMAIN}:monthly_{key}{suffix}"
+        return statistic_id(self.hass, self._entry, key)
 
     def _write_statistics(self, records: list[dict[str, Any]]) -> bool:
-        """Queue the rows. False = recorder not available (tried again)."""
-        if "recorder" not in self.hass.config.components:
-            return False
-        try:
-            from homeassistant.components.recorder.models import StatisticMeanType
-            from homeassistant.components.recorder.statistics import (
-                async_add_external_statistics,
-            )
-            tz = dt_util.get_default_time_zone()
-            for fig in FIGURES:
-                rows = [
-                    {"start": last_hour_of(r["month"], tz), "mean": v, "min": v, "max": v}
-                    for r in records
-                    if (v := r["values"].get(fig.key)) is not None
-                ]
-                if rows:
-                    async_add_external_statistics(self.hass, {
-                        "source": DOMAIN,
-                        "statistic_id": self.statistic_id(fig.key),
-                        "name": f"Hoval {fig.name}",
-                        "unit_of_measurement": fig.unit,
-                        "unit_class": fig.unit_class,
-                        "has_sum": False,
-                        "mean_type": StatisticMeanType.ARITHMETIC,
-                    }, rows)
-        except Exception as err:  # noqa: BLE001 — never break sampling
-            _LOGGER.warning(
-                "Hoval CAN monthly: could not write statistics (%s)", err)
-        return True
+        return write_statistics(self.hass, self._entry, FIGURES, records)
 
     def snapshot(self) -> dict[str, Any]:
         """Block for downloadable diagnostics."""
