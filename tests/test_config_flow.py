@@ -135,7 +135,7 @@ def test_manifest() -> None:
     print("Manifest:")
     import json
     m = json.load(open(os.path.join(COMPONENT, "manifest.json"), encoding="utf-8"))
-    check("version is 0.5.5", m.get("version") == "0.5.5", m.get("version"))
+    check("version is 0.5.6", m.get("version") == "0.5.6", m.get("version"))
     check("integration_type is declared", m.get("integration_type") == "device",
           m.get("integration_type"))
     keys = list(m)
@@ -369,10 +369,11 @@ def test_options_flow_functional() -> None:
     expected = {
         const.CONF_HEATER_POWER, const.CONF_COOLING_POWER,
         const.CONF_SOURCE_TEMP, const.CONF_BRINE_ENTITY,
+        const.CONF_BRINE_OUT_ENTITY,
         const.CONF_BRINE_PUMP_POWER, const.CONF_HEATING_PUMP_POWER,
         const.CONF_STANDBY_POWER,
     }
-    check("all seven options are in the schema",
+    check("all eight options are in the schema",
           set(defaults) == expected,
           f"missing={expected - set(defaults)} extra={set(defaults) - expected}")
 
@@ -398,6 +399,13 @@ def test_options_flow_functional() -> None:
           const.CONF_BRINE_ENTITY not in sch(dict(full)))
     check("selected sensor is accepted",
           sch({**full, const.CONF_BRINE_ENTITY: "sensor.b"})[const.CONF_BRINE_ENTITY] == "sensor.b")
+    # v0.5.6: brine outlet behaves the same way
+    out = next(k for k in sch.schema if str(k.schema) == const.CONF_BRINE_OUT_ENTITY)
+    check("brine outlet sensor is optional without default",
+          isinstance(out, vol.Optional) and isinstance(out.default, vol.Undefined))
+    check("both brine sensors are accepted together",
+          sch({**full, const.CONF_BRINE_ENTITY: "sensor.b", const.CONF_BRINE_OUT_ENTITY: "sensor.c"}
+              )[const.CONF_BRINE_OUT_ENTITY] == "sensor.c")
     sel = sch.schema[mk]
     check("selector offers temperature sensors only",
           sel.config == {"domain": "sensor", "device_class": "temperature"})

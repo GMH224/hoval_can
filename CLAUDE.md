@@ -1,6 +1,6 @@
 # CLAUDE.md — Hoval CAN Integration Developer Context
 
-Version 0.5.5. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
+Version 0.5.6. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
 Minimum Home Assistant: 2026.11. Verified in a real HA 2026.12.3 core.
 Read-only. TCP port 3113, proprietary CAN-BUS stream.
 Reference installation: Hoval UltraSource T comfort (13), B0/W35 13.3 kW,
@@ -128,6 +128,20 @@ before the sensor platform loads — see "Restart persistence" below.
 Modbus register ≠ DatapointId (different address spaces). E.g. Modbus reg 19484 → DpId 9058.
 
 ---
+
+## Monthly figures (v0.5.6, monthly.py)
+
+`MonthlyModel` (pure) + `MonthlyTracker` (60 s timer, own Store `…_monthly`).
+One external statistics row per month and figure, start = last LOCAL hour of the
+month (`last_hour_of`). Rows are offered again once per start; same start time =
+overwritten, never duplicated. The sensors have NO state_class on purpose (HA
+would store the January value hourly under February). Attributes refresh daily.
+Compressor-only brine readings: passive cooling reverses the heat flow and would
+blur the ground trend. External statistic ids are domain-global: second entry
+gets `_<entry_id>` appended. `date.py` = Last Calibration, stored in the same Store,
+user note only. Dashboard 3.1 reads `hoval_can:monthly_*` directly.
+When testing in a real HA core, run from a folder WITHOUT its own
+`custom_components` (the current directory wins over the config directory).
 
 ## COP (v0.5.5)
 
@@ -380,7 +394,7 @@ strings.json / translations/en.json   Options UI (7 fields as of v0.3.1)
 
 ## Tests
 `python3 tests/run_all.py` runs all five suites (one subprocess each, since
-every suite installs its own `sys.modules` HA stubs). 478 checks (v0.5.5), exit 0 == pass.
+every suite installs its own `sys.modules` HA stubs). 531 checks (v0.5.6), exit 0 == pass.
 Individually: `test_protocol`, `test_health`, `test_thread_safety`,
 `test_config_flow`, `test_lifecycle`. All standalone (stub HA, including a
 functional in-memory `Store` stub); only `voluptuous` is required, for the

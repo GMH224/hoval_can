@@ -1,9 +1,9 @@
 # Hoval CAN — Home Assistant Integration
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
-![Version](https://img.shields.io/badge/version-0.5.5-blue)
+![Version](https://img.shields.io/badge/version-0.5.6-blue)
 ![HA min version](https://img.shields.io/badge/HA-2026.11%2B-green)
-![Tests](https://img.shields.io/badge/tests-478%20checks-brightgreen)
+![Tests](https://img.shields.io/badge/tests-531%20checks-brightgreen)
 
 Local-push integration for Hoval heat pump systems with the **WLAN Gateway**. Connects to the proprietary CAN-BUS TCP stream on port 3113. No cloud, no Modbus module required. Strictly **read-only** — nothing is ever written to the bus.
 
@@ -37,6 +37,7 @@ Enter the gateway IP address. Port defaults to 3113. HA tests the connection bef
 | **Passive Cooling Power** | 100 W | 0–500 W | Legacy — kept for its own entity's history; **no longer** part of Total Electrical Power/Energy (see below) |
 | **Model Source Temperature** | 16.5 °C | −5–25 °C | Tuning value of the electrical model, **not** a thermometer reading: it was fitted together with the other model constants. Leave it at 16.5 °C; entering the real brine temperature makes the power read too high. Also the constant source input of the health index |
 | **Brine inlet temperature sensor** | *(empty)* | any temperature sensor | *(v0.5.5, optional)* Home Assistant sensor on the line coming **from** the borehole. Brine colder than 11.5 °C while running raises the calculated power (≈ 2.4 % per °C) and lowers the COP. See *Brine temperature sensor* |
+| **Brine outlet temperature sensor** | *(empty)* | any temperature sensor | *(v0.5.6, optional)* Sensor on the line going **back** to the borehole. Only used for the monthly brine figures |
 | **Brine/Source Pump Power** | 30 W | 0–200 W | Ground-loop circulation pump. Same class of high-efficiency pump as the heating-circuit pump per Hoval's spec sheet — **estimate**, confirm against the actual pump if you can |
 | **Heating Circuit Pump Power** | 20 W | 0–100 W | Nameplate dynamic range 4–40 W. *(v0.5.5)* also counted between compressor runs while the circuit has heating demand |
 | **Standby Power** | 12 W | 0–100 W | TopTronic E controller + 3-way valve actuator idle draw. Always added, independent of heat pump/DHW/cooling state |
@@ -119,6 +120,41 @@ heat = 6.27 + 0.166 × (modulation − 30) − 0.053 × (T_gen − 35)   [kW]
 
 Up to v0.5.4 the sensor showed an older stand-alone formula that read about
 15–20 % high in space heating. Expect a step down in its history.
+
+---
+
+## Monthly figures *(v0.5.6)*
+
+Seven sensors, one value per calendar month:
+
+| Sensor | Definition |
+|---|---|
+| Monthly Brine In / Out | Mean while the compressor runs, after its first 10 minutes |
+| Monthly Brine Difference | Same, only at ≤ 35 % compressor speed so that months are comparable |
+| Monthly COP Heating / Hot Water | Heat ÷ electricity of the heat pump incl. pumps |
+| Monthly COP Total Without Electric Heater | Both together |
+| Monthly COP Total With Electric Heater | Plus electric heater, standby and the heating pump between runs |
+
+- **One stored value per month, dated in that month.** The month closes at
+  midnight; its value is written to Home Assistant's long-term statistics
+  (`hoval_can:monthly_*`) with the time stamp of the month's last hour, so
+  January's value appears in January. If Home Assistant is off at midnight, the
+  value is added at the next start with the same time stamp. Long-term statistics
+  are not purged. Chart them with a *Statistics graph* card, period *Month*.
+- **The sensor shows the last completed month**; attributes carry the month, the
+  current month so far (refreshed daily) and the `statistic_id`.
+- **Unknown instead of a doubtful value**, and no point in the chart: fewer than
+  20 days observed, under 5 h of settled brine readings, or under 5 kWh for a COP.
+- COP is total heat ÷ total electricity, not a mean of COP readings. Passive
+  cooling electricity is left out.
+- The COP figures come from the electrical model: they show operating conditions,
+  **not wear**. Only the brine figures are measured. None of them feeds the
+  health index.
+
+**Last Calibration** (`date`): a note for yourself when you last compared the
+integration with an electricity meter. Not used in any calculation. A comparison
+once or twice a year is what can reveal a slow loss of compressor efficiency: the
+measured power then drifts above the calculated one.
 
 ---
 
@@ -376,6 +412,16 @@ Live CAN data always overwrites a restored value the moment it arrives. A corrup
 ---
 
 ## Changelog
+
+### v0.5.6 — Monthly figures and calibration date
+
+Existing entities, power and COP values are unchanged.
+
+- **Seven monthly sensors** for brine and COP, one permanently stored value per
+  month, dated in the month it describes.
+- **Optional brine outlet sensor** (Configure), used only for the monthly figures.
+- **Last Calibration** date entity.
+
 
 ### v0.5.5 — Winter calibration, consistent COP, optional brine sensor
 

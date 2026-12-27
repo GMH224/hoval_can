@@ -47,7 +47,14 @@ async def async_get_config_entry_diagnostics(
         else {"error": "health tracker not loaded"}
     )
 
+    monthly_tracker = getattr(coord, "monthly_tracker", None)
+    monthly: dict[str, Any] = (
+        monthly_tracker.snapshot() if monthly_tracker is not None
+        else {"error": "monthly tracker not loaded"}
+    )
+
     return async_redact_data(
-        {"entry": entry_info, "coordinator": snapshot, "health": health},
+        {"entry": entry_info, "coordinator": snapshot, "health": health,
+         "monthly": monthly},
         TO_REDACT,
     )

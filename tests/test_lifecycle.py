@@ -66,7 +66,7 @@ def _install():
     # coordinator.py and health.py bind the helper at import time
     # (`from ... import async_track_time_interval`), so rebinding the helper
     # module alone is not enough -- patch the names they actually call.
-    for name in ("hoval_can.coordinator", "hoval_can.health"):
+    for name in ("hoval_can.coordinator", "hoval_can.health", "hoval_can.monthly"):
         target = sys.modules.get(name)
         if target is not None and hasattr(target, "async_track_time_interval"):
             target.async_track_time_interval = _track
@@ -141,13 +141,13 @@ def test_lifecycle() -> None:
         check("platforms forwarded exactly once",
               len(hass.config_entries.forwarded) == 1,
               str(hass.config_entries.forwarded))
-        check("both platforms forwarded in one call",
-              len(hass.config_entries.forwarded[0][1]) == 2,
+        check("all platforms forwarded in one call",
+              len(hass.config_entries.forwarded[0][1]) == 3,
               str(hass.config_entries.forwarded))
 
         await asyncio.sleep(0)
         timers_loaded = len(LIVE_TIMERS)
-        check("repeating timers are running while loaded", timers_loaded >= 2,
+        check("repeating timers are running while loaded", timers_loaded >= 3,
               f"{timers_loaded} timer(s)")
 
         print("Entry unload:")

@@ -81,6 +81,9 @@ SOURCE_TEMP_MAX              = 25.0     # °C
 # replaces CONF_SOURCE_TEMP (a model anchor, fitted together with MODEL_*), it
 # only shifts it — see the BRINE_* constants and brine_correction_k().
 CONF_BRINE_ENTITY = "brine_temp_entity"
+# Optional sensor on the line going BACK to the borehole (v0.5.6). Only used for
+# the monthly figures, never by the electrical model.
+CONF_BRINE_OUT_ENTITY = "brine_out_temp_entity"
 
 # Ground-loop (brine/source) circulation pump. Per Hoval's own spec sheet this
 # is "je eine drehzahlregulierte Hocheffizienzpumpe heizungs- bzw. soleseitig"
@@ -473,6 +476,11 @@ def health_signal(entry_id: str) -> str:
     return f"{DOMAIN}_{entry_id}_health"
 
 
+def monthly_signal(entry_id: str) -> str:
+    """Dispatcher signal: monthly figures changed (v0.5.6)."""
+    return f"{DOMAIN}_{entry_id}_monthly"
+
+
 # ── Sensor descriptions ───────────────────────────────────────────────────
 @dataclass(frozen=True)
 class HovalSensorDescription:
@@ -646,3 +654,16 @@ STORAGE_VERSION = 1
 # storage constantly. Store.async_delay_save coalesces repeated calls within
 # this window into a single write, and still flushes on HA shutdown.
 PERSIST_SAVE_DELAY_S = 30
+
+# ── Monthly figures (v0.5.6, monthly.py) ───────────────────────────────────
+MONTHLY_STORE_SUFFIX: str         = "monthly"
+MONTHLY_SAMPLE_INTERVAL_S: int    = 60
+MONTHLY_MAX_GAP_S: float          = 180.0     # cap for one interval
+MONTHLY_SAVE_DELAY_S: int         = 300
+MONTHLY_PUBLISH_INTERVAL_S: float = 86400.0   # attribute refresh
+MONTHLY_HISTORY_MAX: int          = 240       # months kept
+MONTHLY_LOW_MODULATION: float     = 35.0      # % limit for the brine difference
+# Minimum data for a figure to count; below → Unknown and no statistics row.
+MONTHLY_MIN_COVERAGE_S: float     = 20 * 86400.0
+MONTHLY_MIN_BRINE_S: float        = 5 * 3600.0
+MONTHLY_MIN_ELEC_KWH: float       = 5.0

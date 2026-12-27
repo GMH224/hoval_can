@@ -44,7 +44,7 @@ class _EC(enum.Enum):
 
 
 class _Platform(enum.Enum):
-    SENSOR = "sensor"; BINARY_SENSOR = "binary_sensor"
+    SENSOR = "sensor"; BINARY_SENSOR = "binary_sensor"; DATE = "date"
 
 
 _mod("homeassistant")
@@ -77,6 +77,17 @@ def _redact(data, to_redact):
 
 _mod("homeassistant.components.diagnostics", async_redact_data=_redact)
 _mod("homeassistant.helpers")
+_mod("homeassistant.components.date", DateEntity=type("DateEntity", (), {}))
+
+
+# v0.5.6: homeassistant.util.dt with a fixed, settable time zone.
+import datetime as _dtm
+from zoneinfo import ZoneInfo as _ZI
+_TZ = _ZI("Europe/Zurich")
+_mod("homeassistant.util")
+_mod("homeassistant.util.dt", as_local=lambda d: d.astimezone(_TZ),
+     get_default_time_zone=lambda: _TZ, UTC=_dtm.UTC)
+sys.modules["homeassistant.util"].dt = sys.modules["homeassistant.util.dt"]
 
 # Recording dispatcher so tests can assert which signals were emitted.
 _SENT: list = []

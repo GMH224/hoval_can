@@ -20,7 +20,7 @@ from .const import (
     COOLING_POWER_MAX, COOLING_POWER_MIN,
     CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C,
     SOURCE_TEMP_MAX, SOURCE_TEMP_MIN,
-    CONF_BRINE_ENTITY,
+    CONF_BRINE_ENTITY, CONF_BRINE_OUT_ENTITY,
     CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W,
     BRINE_PUMP_POWER_MAX, BRINE_PUMP_POWER_MIN,
     CONF_HEATING_PUMP_POWER, DEFAULT_HEATING_PUMP_POWER_W,
@@ -120,6 +120,7 @@ class HovalCANOptionsFlow(OptionsFlowWithReload):
             opts.get(CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C)
         )
         current_brine_entity = opts.get(CONF_BRINE_ENTITY)
+        current_brine_out = opts.get(CONF_BRINE_OUT_ENTITY)
         current_brine_pump = float(
             opts.get(CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W)
         )
@@ -150,6 +151,13 @@ class HovalCANOptionsFlow(OptionsFlowWithReload):
                 CONF_BRINE_ENTITY,
                 description=({"suggested_value": current_brine_entity}
                              if current_brine_entity else None),
+            ): EntitySelector(
+                EntitySelectorConfig(domain="sensor", device_class="temperature")
+            ),
+            vol.Optional(
+                CONF_BRINE_OUT_ENTITY,
+                description=({"suggested_value": current_brine_out}
+                             if current_brine_out else None),
             ): EntitySelector(
                 EntitySelectorConfig(domain="sensor", device_class="temperature")
             ),

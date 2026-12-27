@@ -8,9 +8,10 @@ from homeassistant.core import HomeAssistant
 
 from .coordinator import HovalCANCoordinator, HovalConfigEntry
 from .health import HealthTracker
+from .monthly import MonthlyTracker
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.DATE]
 
 # HovalConfigEntry is defined in coordinator.py and re-exported here so the
 # entry-point module still advertises the integration's public typing surface.
@@ -26,6 +27,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: HovalConfigEntry) -> boo
     health = HealthTracker(hass, entry, coordinator)
     await health.async_start()
     coordinator.health_tracker = health
+    # Monthly figures (v0.5.6): same pattern, own Store and 60 s timer.
+    monthly = MonthlyTracker(hass, entry, coordinator)
+    await monthly.async_start()
+    coordinator.monthly_tracker = monthly
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     # Entities are now subscribed to dispatcher signals — replay any state
@@ -48,5 +53,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: HovalConfigEntry) -> bo
         )
         if health is not None:
             await health.async_stop()   # cancels timer + final Store save
+        monthly: MonthlyTracker | None = getattr(
+            coordinator, "monthly_tracker", None
+        )
+        if monthly is not None:
+            await monthly.async_stop()
         await coordinator.async_stop()
     return unloaded

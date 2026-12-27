@@ -58,7 +58,7 @@ _mod("homeassistant")
 _mod("homeassistant.core", HomeAssistant=type("HomeAssistant", (), {}),
      callback=lambda f: f)
 class _Platform(enum.Enum):
-    SENSOR = "sensor"; BINARY_SENSOR = "binary_sensor"
+    SENSOR = "sensor"; BINARY_SENSOR = "binary_sensor"; DATE = "date"
 
 
 _mod("homeassistant.const", EntityCategory=_EC, Platform=_Platform,
@@ -95,6 +95,9 @@ class _FakeStore:
 
 
 _mod("homeassistant.helpers.storage", Store=_FakeStore)
+_mod("homeassistant.util")
+_mod("homeassistant.util.dt", as_local=lambda d: d.astimezone())   # monthly.py
+sys.modules["homeassistant.util"].dt = sys.modules["homeassistant.util.dt"]
 
 sys.path.insert(0, os.path.join(
     os.path.dirname(__file__), "..", "custom_components"))

@@ -22,7 +22,7 @@ from .const import (
     CONF_HEATER_POWER, DEFAULT_HEATER_POWER_KW, DEFAULT_PORT,
     CONF_COOLING_POWER, DEFAULT_COOLING_POWER_W,
     CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C,
-    CONF_BRINE_ENTITY, BRINE_SETTLE_S, BRINE_STALE_S, BRINE_HOLD_S,
+    CONF_BRINE_ENTITY, CONF_BRINE_OUT_ENTITY, BRINE_SETTLE_S, BRINE_STALE_S, BRINE_HOLD_S,
     BRINE_MIN_VALID_C, BRINE_MAX_VALID_C,
     CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W,
     CONF_HEATING_PUMP_POWER, DEFAULT_HEATING_PUMP_POWER_W,
@@ -192,6 +192,18 @@ class HovalCANCoordinator:
         return round(model_heat_kw(*self._model_inputs()) / kw, 2)
 
     @property
+    def heat_output_kw(self) -> float | None:
+        """Heat behind `cop` (kW_th): 0 while off, None while unknown (v0.5.6)."""
+        active = self.heat_pump_active
+        if active is None:
+            return None
+        if not active:
+            return 0.0
+        if self._data.get(DP_HEAT_GEN) is None:
+            return None
+        return model_heat_kw(*self._model_inputs())
+
+    @property
     def source_temp_c(self) -> float:
         """Source temperature anchor of the electrical model, °C (options).
 
@@ -212,9 +224,29 @@ class HovalCANCoordinator:
         ent = self._entry.options.get(CONF_BRINE_ENTITY)
         return ent if isinstance(ent, str) and ent else None
 
-    def _read_brine_c(self) -> float | None:
+    @property
+    def brine_out_entity_id(self) -> str | None:
+        """Configured brine outlet sensor (v0.5.6), None when not used."""
+        ent = self._entry.options.get(CONF_BRINE_OUT_ENTITY)
+        return ent if isinstance(ent, str) and ent else None
+
+    def read_brine_in_c(self) -> float | None:
+        """Current inlet reading, not necessarily settled (see brine_settled)."""
+        return self._read_brine_c(self.brine_entity_id)
+
+    def read_brine_out_c(self) -> float | None:
+        """Current outlet reading, not necessarily settled (see brine_settled)."""
+        return self._read_brine_c(self.brine_out_entity_id)
+
+    @property
+    def brine_settled(self) -> bool:
+        """Compressor running long enough for the pipe probes to have settled."""
+        return (self.heat_pump_active is True
+                and self._brine_active_since is not None
+                and self._now() - self._brine_active_since >= BRINE_SETTLE_S)
+
+    def _read_brine_c(self, ent: str | None) -> float | None:
         """Current sensor value in °C; None if missing, frozen or implausible."""
-        ent = self.brine_entity_id
         state = self.hass.states.get(ent) if ent else None
         if state is None:
             return None
@@ -235,8 +267,6 @@ class HovalCANCoordinator:
     def _update_brine(self) -> None:
         """Take over a settled brine reading. Called on every model input frame
         (every few seconds in the field), so no extra listener is needed."""
-        if self.brine_entity_id is None:
-            return
         now = self._now()
         if not self.heat_pump_active:
             self._brine_active_since = None
@@ -245,7 +275,7 @@ class HovalCANCoordinator:
             self._brine_active_since = now
         if now - self._brine_active_since < BRINE_SETTLE_S:
             return
-        value = self._read_brine_c()
+        value = self.read_brine_in_c()
         if value is not None:
             self._brine_settled_c = value
             self._brine_settled_at = now
@@ -719,6 +749,7 @@ class HovalCANCoordinator:
                 "heating_pump_power_w": round(self.heating_pump_kw * 1000.0, 1),
                 "standby_power_w": round(self.standby_kw * 1000.0, 1),
                 "brine_temp_entity": self.brine_entity_id,
+                "brine_out_temp_entity": self.brine_out_entity_id,
             },
             "derived": {
                 "cop": self.cop,

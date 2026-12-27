@@ -23,10 +23,11 @@ from .const import (
     DOMAIN, PERSISTENT_DPIDS, SENSOR_DESCRIPTIONS,
     DP_MODULATION, DP_THERMAL_POWER, DP_OPMSG, DP_HP_POWER, DP_STATUS_HC,
     MODEL_INPUT_DPIDS,
-    connection_signal, cooling_signal, dp_signal, health_signal,
+    connection_signal, cooling_signal, dp_signal, health_signal, monthly_signal,
     heater_signal,
 )
 from .coordinator import HovalCANCoordinator, HovalConfigEntry
+from .monthly import FIGURES
 from .health import HEALTH_STATUS_OPTIONS, STATUS_INSUFF_BASELINE
 
 _LOGGER = logging.getLogger(__name__)
@@ -68,6 +69,8 @@ async def async_setup_entry(
         HovalHealthIndexSensor(coord, entry),
         HovalHealthStatusSensor(coord, entry),
         HovalHealthConfidenceSensor(coord, entry),
+        # Monthly figures (v0.5.6), tracker created in __init__.py.
+        *(HovalMonthlySensor(coord, entry, fig) for fig in FIGURES),
         # Diagnostic telemetry (promoted from connectivity-sensor attributes
         # to first-class, recordable/alarmable entities).
         HovalDataAgeSensor(coord, entry),
@@ -1150,6 +1153,70 @@ class HovalHealthConfidenceSensor(HovalHealthBaseSensor):
         conf = model.confidence()
         conf.pop("confidence", None)
         return conf
+
+
+class HovalMonthlySensor(SensorEntity):
+    """Value of the last completed month (v0.5.6, monthly.py).
+
+    Deliberately WITHOUT state_class: HA would otherwise store the same number
+    every hour under the wrong month. The permanent record is one long-term
+    statistics row per month (attribute `statistic_id`), dated in that month.
+    Unknown until a month is complete or when it had too little data.
+    """
+    _attr_has_entity_name = True
+    _attr_should_poll     = False
+
+    def __init__(self, coord: HovalCANCoordinator, entry: ConfigEntry, fig) -> None:
+        self._coord = coord
+        self._entry = entry
+        self._fig = fig
+        self._attr_device_info = _device_info(entry)
+        self._attr_unique_id = f"{entry.entry_id}_monthly_{fig.key}"
+        self._attr_name = fig.name
+        self._attr_icon = fig.icon
+        self._attr_native_unit_of_measurement = fig.unit
+        self._attr_suggested_display_precision = fig.decimals
+        if fig.unit == "°C":
+            self._attr_device_class = SensorDeviceClass.TEMPERATURE
+
+    @property
+    def _tracker(self):
+        return getattr(self._coord, "monthly_tracker", None)
+
+    @property
+    def available(self) -> bool:
+        return self._tracker is not None
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, monthly_signal(self._entry.entry_id), self._update,
+            )
+        )
+
+    @callback
+    def _update(self) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self):
+        last = self._tracker.model.last if self._tracker else None
+        return last["values"].get(self._fig.key) if last else None
+
+    @property
+    def extra_state_attributes(self):
+        tracker = self._tracker
+        if tracker is None:
+            return None
+        model, key = tracker.model, self._fig.key
+        last = model.last or {}
+        return {
+            "month": last.get("month"),
+            "days_covered": last.get("days_covered"),
+            "current_month": model.open.month or None,
+            "current_month_so_far": model.open.values(final=False).get(key),
+            "statistic_id": tracker.statistic_id(key),
+        }
 
 
 class HovalDiagnosticSensor(SensorEntity):
