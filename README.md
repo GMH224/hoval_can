@@ -1,7 +1,7 @@
 # Hoval CAN — Home Assistant Integration
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
-![Version](https://img.shields.io/badge/version-0.5.6-blue)
+![Version](https://img.shields.io/badge/version-0.5.7-blue)
 ![HA min version](https://img.shields.io/badge/HA-2026.11%2B-green)
 ![Tests](https://img.shields.io/badge/tests-531%20checks-brightgreen)
 
@@ -29,18 +29,30 @@ Enter the gateway IP address. Port defaults to 3113. HA tests the connection bef
 
 ### Options (Configure button)
 
-**Settings → Devices & Services → Hoval CAN → Configure**
+**Settings → Devices & Services → Hoval CAN → Configure**. Two pages; everything
+is saved at the end of page 2.
+
+**Page 1: power values**
 
 | Option | Default | Range | Notes |
 |---|---|---|---|
 | **Electric Heater Rated Power** | 3.0 kW | 0.5–12.0 kW | Check unit data plate |
 | **Passive Cooling Power** | 100 W | 0–500 W | Legacy — kept for its own entity's history; **no longer** part of Total Electrical Power/Energy (see below) |
 | **Model Source Temperature** | 16.5 °C | −5–25 °C | Tuning value of the electrical model, **not** a thermometer reading: it was fitted together with the other model constants. Leave it at 16.5 °C; entering the real brine temperature makes the power read too high. Also the constant source input of the health index |
-| **Brine inlet temperature sensor** | *(empty)* | any temperature sensor | *(v0.5.5, optional)* Home Assistant sensor on the line coming **from** the borehole. Brine colder than 11.5 °C while running raises the calculated power (≈ 2.4 % per °C) and lowers the COP. See *Brine temperature sensor* |
-| **Brine outlet temperature sensor** | *(empty)* | any temperature sensor | *(v0.5.6, optional)* Sensor on the line going **back** to the borehole. Only used for the monthly brine figures |
 | **Brine/Source Pump Power** | 30 W | 0–200 W | Ground-loop circulation pump. Same class of high-efficiency pump as the heating-circuit pump per Hoval's spec sheet — **estimate**, confirm against the actual pump if you can |
 | **Heating Circuit Pump Power** | 20 W | 0–100 W | Nameplate dynamic range 4–40 W. *(v0.5.5)* also counted between compressor runs while the circuit has heating demand |
 | **Standby Power** | 12 W | 0–100 W | TopTronic E controller + 3-way valve actuator idle draw. Always added, independent of heat pump/DHW/cooling state |
+
+**Page 2: sensors and calibration** — all optional
+
+| Option | Default | Range | Notes |
+|---|---|---|---|
+| **Brine inlet temperature sensor** | *(empty)* | any temperature sensor | *(v0.5.5, optional)* Home Assistant sensor on the line coming **from** the borehole. Brine colder than 11.5 °C while running raises the calculated power (≈ 2.4 % per °C) and lowers the COP. See *Brine temperature sensor* |
+| **Brine outlet temperature sensor** | *(empty)* | any temperature sensor | *(v0.5.6, optional)* Sensor on the line going **back** to the borehole. Only used for the monthly brine figures |
+| **House consumption sensor** | *(empty)* | any sensor in W or kW | *(v0.5.7)* Power of the **whole house** including the heat pump, whether it comes from the grid, solar panels or battery. Not the grid meter alone. Switches the calibration on. See *Calibration against the house meter* |
+| **Solar power sensor** | *(empty)* | any sensor in W or kW | *(v0.5.7)* All panels together. Only used to skip measurements in strong sun |
+| **Keep a minute log** | on | on / off | *(v0.5.7)* 13 months of measured values in the configuration folder. Only with a house consumption sensor |
+| **Automatic correction** | **off** | on / off | *(v0.5.7)* Off: deviations are only shown |
 
 COP is **not** configurable — it follows from the electrical model (see below).
 
@@ -48,7 +60,7 @@ COP is **not** configurable — it follows from the electrical model (see below)
 
 ## Entities
 
-### Sensors (59)
+### Sensors (59, plus 5 with a house consumption sensor)
 
 #### Temperatures (7)
 `outdoor_temp`, `room_temp`, `flow_temp`, `dhw_temp`, `heat_gen_temp`, `solar_storage_temp`\*, `circulation_temp`\*
@@ -155,6 +167,63 @@ Seven sensors, one value per calendar month:
 integration with an electricity meter. Not used in any calculation. A comparison
 once or twice a year is what can reveal a slow loss of compressor efficiency: the
 measured power then drifts above the calculated one.
+
+---
+
+## Calibration against the house meter *(optional, v0.5.7)*
+
+With a house consumption sensor the integration compares its calculated power
+with reality, by itself, every night. **By default it only watches: power, energy
+and COP do not change.**
+
+### How it works
+
+When the compressor starts, stops or changes speed, the house load jumps within
+minutes. Each measured jump is compared with the calculated one; the slowly
+changing rest of the house cancels out. A jump in a quiet house counts a lot, one
+during cooking little, and about one jump in four is expected to be disturbed.
+Left out: electric heater, passive cooling, missing meter values, restarts, and
+solar power of 2 kW or more.
+
+| Sensor | Meaning |
+|---|---|
+| Monthly Deviation Heating / High Speed / Hot Water | House meter minus calculation in %, last completed month. **Positive = the heat pump used more than calculated.** Heating and high speed use the last 60 days, hot water 180 days |
+| Calibration Jumps This Month | Usable jumps; attributes say what was left out and why |
+| Wear Status | `learning`, `normal`, `watch`, `check` |
+
+- **Unknown instead of a doubtful value:** at least 60 jumps for heating, 20 each
+  for high speed (70 % compressor speed) and hot water, on at least 10 different
+  days, and an estimated uncertainty below 1 % (hot water 1.5 %).
+- The attribute `preliminary` shows the present estimate after a few days, with
+  its uncertainty. It is refreshed at 23:01.
+- One stored value per month in the long-term statistics
+  (`hoval_can:monthly_deviation_*`), like the other monthly figures.
+- The **heating pump** wattage matters here: it runs between compressor runs and
+  is part of every jump. 10 W too little shifts the heating result by almost 1 %.
+
+### Automatic correction
+
+Leave it off until the deviations have been checked over a winter. When on, once
+a month: at most 1 percentage point per change, at most ±5 % in total (high speed
+±8 %), only with enough reliable data, and only if the new value also predicts
+days it was not calculated from better than the old one. Past values are never
+changed. Switching it off removes the correction at once.
+
+### Wear
+
+Drift is always measured against the original, uncorrected model, so the
+correction cannot hide it. The brine temperature is taken into account. The
+status stays on `learning` for 15 complete months; a sudden deviation above 5 %
+is reported as a notification as soon as three earlier complete months exist. The
+limits come from a simulation, not from a real worn compressor: treat the status
+as a hint.
+
+### Files
+
+`<config>/hoval_can_log/<entry id>/`: one compressed file per finished day (about
+10 kB, 4 MB a year, deleted after 13 months) and `jumps.csv` (kept). They contain
+the load profile of your house: **never publish them.** They are part of Home
+Assistant backups. The folder can be deleted at any time.
 
 ---
 
@@ -412,6 +481,18 @@ Live CAN data always overwrites a restored value the moment it arrives. A corrup
 ---
 
 ## Changelog
+
+### v0.5.7 — Calibration against the house meter (watch mode)
+
+Existing entities, power and COP values are unchanged. Without a house
+consumption sensor nothing new runs.
+
+- **Nightly comparison** with a house consumption sensor, five new sensors:
+  three monthly deviations, usable jumps, wear status.
+- **Configure has two pages.** The brine sensors moved to page 2; the selection
+  is kept.
+- **Minute log** for 13 months in the configuration folder.
+- **Automatic correction** in small, limited steps. Off by default.
 
 ### v0.5.6 — Monthly figures and calibration date
 

@@ -1,6 +1,6 @@
 # CLAUDE.md — Hoval CAN Integration Developer Context
 
-Version 0.5.6. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
+Version 0.5.7. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
 Minimum Home Assistant: 2026.11. Verified in a real HA 2026.12.3 core.
 Read-only. TCP port 3113, proprietary CAN-BUS stream.
 Reference installation: Hoval UltraSource T comfort (13), B0/W35 13.3 kW,
@@ -142,6 +142,36 @@ gets `_<entry_id>` appended. `date.py` = Last Calibration, stored in the same St
 user note only. Dashboard 3.1 reads `hoval_can:monthly_*` directly.
 When testing in a real HA core, run from a folder WITHOUT its own
 `custom_components` (the current directory wins over the config directory).
+
+## Calibration (v0.5.7, calibration.py + calibration_tracker.py)
+
+`calibration.py` = pure maths (no HA, no numpy, runs in the executor).
+`calibration_tracker.py` = HA glue, created ONLY when `CONF_HOUSE_ENTITY` is set
+(then also five entities). Watch mode = `CONF_AUTO_CORRECTION` off (default):
+`coordinator.calibration_factor` is exactly 1.0.
+- `heat_pump_reference_kw` = model without correction; `heat_pump_total_kw` =
+  reference × factor. Jumps, deviations and wear ALWAYS use the reference. Never
+  calibrate against the corrected value, it would hide wear.
+- Jump: median of minutes −8…−3 vs +3…+8. σ = 0.03 + 0.5·min(noise, 0.6);
+  likelihood 75 % N(σ) + 25 % N(0.8 kW), solved by EM, errors clustered by day.
+  A plain filter (cut by standard deviation) was no better than no filter.
+- The heating pump runs in pauses (`Minute.pump`): it is subtracted from every
+  start/stop. 10 W wrong ≈ 0.8 % in the heating result.
+- House load = time-weighted mean over the minute (`MinuteMean`), not a snapshot
+  (0.45 instead of 0.62 % uncertainty on the same data). Negative values = meter
+  and inverter out of step → not used.
+- Solar ≥ 2 kW → jump not used: 3–5 % low there in autumn data. A battery sensor
+  is not needed as long as the house sensor covers grid + all inverters.
+- Speed changes and starts at high speed need the LIVE speed (DpId 30); the
+  polled one arrives up to 20 min late and gave a nonsense −50 %.
+- `high_speed` = deviation at 70 % modulation (heating + speed term), only shown
+  when heating is shown.
+- Month closes in the first nightly job of the next month (23:01). `values` use
+  overlapping windows, `month_only` does not and feeds `wear_status`.
+- `brine_slope`: information only (attribute), NOT applied to the model. Decide
+  after a winter and a summer with ≥ 3 K brine range.
+- Minute log: UTC days, plain CSV until the day after, then gz. Store holds 400
+  days of jumps, `jumps.csv` holds all. Never put these files in the repository.
 
 ## COP (v0.5.5)
 
@@ -393,10 +423,10 @@ strings.json / translations/en.json   Options UI (7 fields as of v0.3.1)
    a more robust passive-cooling detection than the current single-status read.
 
 ## Tests
-`python3 tests/run_all.py` runs all five suites (one subprocess each, since
-every suite installs its own `sys.modules` HA stubs). 531 checks (v0.5.6), exit 0 == pass.
+`python3 tests/run_all.py` runs all seven suites (one subprocess each, since
+every suite installs its own `sys.modules` HA stubs). 651 checks (v0.5.7), exit 0 == pass.
 Individually: `test_protocol`, `test_health`, `test_thread_safety`,
-`test_config_flow`, `test_lifecycle`. All standalone (stub HA, including a
+`test_config_flow`, `test_lifecycle`, `test_monthly`, `test_calibration`. All standalone (stub HA, including a
 functional in-memory `Store` stub); only `voluptuous` is required, for the
 config-flow suite.
 
