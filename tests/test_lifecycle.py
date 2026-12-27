@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import tempfile
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,6 +38,7 @@ def check(label: str, cond: bool, detail: str = "") -> None:
 
 # ── Instrumented stubs ────────────────────────────────────────────────────
 
+_TMP = tempfile.mkdtemp()
 LIVE_TIMERS: list[str] = []
 LIVE_TASKS: list[asyncio.Task] = []
 
@@ -59,6 +61,9 @@ def _install():
 
     sys.modules["homeassistant.helpers.event"].async_track_time_interval = _track
 
+    def _track_change(hass, action, hour=None, minute=None, second=None):
+        return _track(hass, action, None)
+
     sys.path.insert(0, os.path.join(ROOT, "custom_components"))
     import importlib
     mod = importlib.import_module("hoval_can")
@@ -70,6 +75,8 @@ def _install():
         target = sys.modules.get(name)
         if target is not None and hasattr(target, "async_track_time_interval"):
             target.async_track_time_interval = _track
+    sys.modules["hoval_can.calibration_tracker"].async_track_time_change = _track_change
+    sys.modules["hoval_can.calibration_tracker"].async_track_state_change_event = _track_change
     return mod
 
 
@@ -104,8 +111,20 @@ class _ConfigEntries:
 
 def _hass():
     loop = asyncio.get_event_loop()
+    async def _job(fn, *args):
+        return fn(*args)
+
+    def _listen_once(event, action):
+        LIVE_TIMERS.append("stop listener")
+        return lambda: LIVE_TIMERS.remove("stop listener")
+
     return types.SimpleNamespace(
-        loop=loop, data={}, config_entries=_ConfigEntries()
+        loop=loop, data={}, config_entries=_ConfigEntries(),
+        async_add_executor_job=_job,
+        bus=types.SimpleNamespace(async_listen_once=_listen_once),
+        states=types.SimpleNamespace(get=lambda e: None),
+        config=types.SimpleNamespace(
+            components=set(), path=lambda *p: os.path.join(_TMP, *p)),
     )
 
 
@@ -188,6 +207,23 @@ def test_lifecycle() -> None:
         check("each reload unloaded platforms exactly once",
               len(hass2.config_entries.unloaded) == 5,
               str(len(hass2.config_entries.unloaded)))
+
+        print("With a house sensor (v0.5.7 calibration):")
+        check("no house sensor: calibration not loaded",
+              getattr(coord, "calibration_tracker", None) is None)
+        hass3, entry3 = _hass(), _Entry()
+        entry3.options = {"house_power_entity": "sensor.house"}
+        for i in range(3):
+            ok = await mod.async_setup_entry(hass3, entry3)
+            tr = entry3.runtime_data.calibration_tracker
+            if i == 0:
+                check("calibration runs in watch mode by default",
+                      ok and tr is not None and not tr.correcting)
+                check("minute, night and shutdown hooks are set",
+                      sum("_tick" in t or "_async_night" in t or "stop" in t or "_house" in t
+                          for t in LIVE_TIMERS) >= 4, str(LIVE_TIMERS))
+            await mod.async_unload_entry(hass3, entry3)
+        check("nothing leaked across 3 reloads", LIVE_TIMERS == [], str(LIVE_TIMERS))
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)

@@ -58,7 +58,8 @@ class _UnitOfEnergy:
 
 _mod("homeassistant.const", Platform=_Platform, EntityCategory=_EC,
      STATE_UNAVAILABLE="unavailable", STATE_UNKNOWN="unknown",
-     CONF_HOST="host", CONF_PORT="port", UnitOfEnergy=_UnitOfEnergy)
+     CONF_HOST="host", CONF_PORT="port", UnitOfEnergy=_UnitOfEnergy,
+     EVENT_HOMEASSISTANT_STOP="homeassistant_stop")
 _mod("homeassistant.config_entries", ConfigEntry=type("ConfigEntry", (), {}))
 _mod("homeassistant.components")
 _mod("homeassistant.components.sensor",
@@ -86,7 +87,8 @@ from zoneinfo import ZoneInfo as _ZI
 _TZ = _ZI("Europe/Zurich")
 _mod("homeassistant.util")
 _mod("homeassistant.util.dt", as_local=lambda d: d.astimezone(_TZ),
-     get_default_time_zone=lambda: _TZ, UTC=_dtm.UTC)
+     get_default_time_zone=lambda: _TZ, UTC=_dtm.UTC,
+     utcnow=lambda: _dtm.datetime.now(_dtm.UTC))
 sys.modules["homeassistant.util"].dt = sys.modules["homeassistant.util.dt"]
 
 # Recording dispatcher so tests can assert which signals were emitted.
@@ -111,7 +113,9 @@ _mod("homeassistant.helpers.entity_platform",
      AddConfigEntryEntitiesCallback=type(
          "AddConfigEntryEntitiesCallback", (), {}))
 _mod("homeassistant.helpers.event",
-     async_track_time_interval=lambda *a, **k: (lambda: None))
+     async_track_time_interval=lambda *a, **k: (lambda: None),
+     async_track_state_change_event=lambda *a, **k: (lambda: None),
+     async_track_time_change=lambda *a, **k: (lambda: None))
 _mod("homeassistant.helpers.restore_state",
      RestoreEntity=type("RestoreEntity", (), {}))
 

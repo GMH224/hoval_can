@@ -18,6 +18,7 @@ SUITES = [
     ("test_protocol", "framing, decoder, COP model, watchdog, diagnostics"),
     ("test_health", "health index, Gütegrad, cold-start gating"),
     ("test_monthly", "monthly figures, statistics rows, calibration date"),
+    ("test_calibration", "jumps, fit, correction rules, wear, files, nightly job"),
     ("test_thread_safety", "dispatcher job types (HA 2026.9 loop safety)"),
     ("test_config_flow", "config/options flow + 2026.12 lifecycle contracts"),
     ("test_lifecycle", "entry setup/unload/reload, resource cleanup"),

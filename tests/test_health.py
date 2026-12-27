@@ -63,7 +63,8 @@ class _Platform(enum.Enum):
 
 _mod("homeassistant.const", EntityCategory=_EC, Platform=_Platform,
      STATE_UNAVAILABLE="unavailable", STATE_UNKNOWN="unknown",
-     CONF_HOST="host", CONF_PORT="port", UnitOfEnergy=_UnitOfEnergy)
+     CONF_HOST="host", CONF_PORT="port", UnitOfEnergy=_UnitOfEnergy,
+     EVENT_HOMEASSISTANT_STOP="homeassistant_stop")
 _mod("homeassistant.config_entries", ConfigEntry=type("ConfigEntry", (), {}))
 _mod("homeassistant.components")
 _mod("homeassistant.components.sensor",
@@ -75,7 +76,9 @@ _mod("homeassistant.helpers.dispatcher",
      async_dispatcher_send=lambda hass, sig, *a, **k: _SENT.append(sig),
      async_dispatcher_connect=lambda *a, **k: (lambda: None))
 _mod("homeassistant.helpers.event",
-     async_track_time_interval=lambda *a, **k: (lambda: None))
+     async_track_time_interval=lambda *a, **k: (lambda: None),
+     async_track_state_change_event=lambda *a, **k: (lambda: None),
+     async_track_time_change=lambda *a, **k: (lambda: None))
 
 
 class _FakeStore:

@@ -135,7 +135,7 @@ def test_manifest() -> None:
     print("Manifest:")
     import json
     m = json.load(open(os.path.join(COMPONENT, "manifest.json"), encoding="utf-8"))
-    check("version is 0.5.6", m.get("version") == "0.5.6", m.get("version"))
+    check("version is 0.5.7", m.get("version") == "0.5.7", m.get("version"))
     check("integration_type is declared", m.get("integration_type") == "device",
           m.get("integration_type"))
     keys = list(m)
@@ -187,7 +187,8 @@ def _install_stubs():
             return value
 
     _mod("homeassistant.helpers.selector",
-         EntitySelector=_EntitySelector, EntitySelectorConfig=dict)
+         EntitySelector=_EntitySelector, EntitySelectorConfig=dict,
+         BooleanSelector=lambda: bool)
 
     class ConfigFlowResult(dict):
         pass
@@ -217,7 +218,7 @@ def _install_stubs():
         def async_show_form(self, *, step_id, data_schema=None, errors=None, **kw):
             return ConfigFlowResult(
                 type="form", step_id=step_id,
-                data_schema=data_schema, errors=errors or {},
+                data_schema=data_schema, errors=errors or {}, **kw,
             )
 
         def async_abort(self, *, reason):
@@ -365,62 +366,78 @@ def test_options_flow_functional() -> None:
           defaults.get(const.CONF_SOURCE_TEMP) == const.DEFAULT_SOURCE_TEMP_C,
           str(defaults.get(const.CONF_SOURCE_TEMP)))
 
-    # All seven options must be present so saving one cannot drop the others.
-    expected = {
-        const.CONF_HEATER_POWER, const.CONF_COOLING_POWER,
-        const.CONF_SOURCE_TEMP, const.CONF_BRINE_ENTITY,
-        const.CONF_BRINE_OUT_ENTITY,
+    page1 = {
+        const.CONF_HEATER_POWER, const.CONF_COOLING_POWER, const.CONF_SOURCE_TEMP,
         const.CONF_BRINE_PUMP_POWER, const.CONF_HEATING_PUMP_POWER,
         const.CONF_STANDBY_POWER,
     }
-    check("all eight options are in the schema",
-          set(defaults) == expected,
-          f"missing={expected - set(defaults)} extra={set(defaults) - expected}")
+    sensors = {const.CONF_BRINE_ENTITY, const.CONF_BRINE_OUT_ENTITY,
+               const.CONF_HOUSE_ENTITY, const.CONF_SOLAR_ENTITY}
+    page2 = sensors | {const.CONF_MINUTE_LOG, const.CONF_AUTO_CORRECTION}
+    check("page 1 holds the six power values", set(defaults) == page1, str(set(defaults) ^ page1))
+    check("page 1 is not the last step", form.get("last_step") is False)
 
-    # v0.5.5: optional brine sensor — clearable, so no default, only a suggestion
-    def brine_marker(options):
+    def second(options, page1_input=None):
         class _E:
             pass
         _E.options = options
         fl = cfmod.HovalCANOptionsFlow(); fl.config_entry = _E()
-        sch = asyncio.run(fl.async_step_init(None))["data_schema"]
-        return sch, next(k for k in sch.schema if str(k.schema) == const.CONF_BRINE_ENTITY)
-    sch, mk = brine_marker({})
-    check("brine sensor is optional without default",
-          isinstance(mk, vol.Optional) and isinstance(mk.default, vol.Undefined))
-    full = {str(k.schema): v for k, v in ((k, defaults[str(k.schema)]) for k in schema.schema)
-            if v is not None}
-    check("form validates with the brine field left empty",
-          const.CONF_BRINE_ENTITY not in sch(dict(full)))
-    sch, mk = brine_marker({const.CONF_BRINE_ENTITY: "sensor.a"})
-    check("stored brine sensor is suggested",
-          mk.description == {"suggested_value": "sensor.a"})
-    check("clearing the field removes the sensor",
-          const.CONF_BRINE_ENTITY not in sch(dict(full)))
-    check("selected sensor is accepted",
-          sch({**full, const.CONF_BRINE_ENTITY: "sensor.b"})[const.CONF_BRINE_ENTITY] == "sensor.b")
-    # v0.5.6: brine outlet behaves the same way
-    out = next(k for k in sch.schema if str(k.schema) == const.CONF_BRINE_OUT_ENTITY)
-    check("brine outlet sensor is optional without default",
-          isinstance(out, vol.Optional) and isinstance(out.default, vol.Undefined))
-    check("both brine sensors are accepted together",
-          sch({**full, const.CONF_BRINE_ENTITY: "sensor.b", const.CONF_BRINE_OUT_ENTITY: "sensor.c"}
-              )[const.CONF_BRINE_OUT_ENTITY] == "sensor.c")
-    sel = sch.schema[mk]
-    check("selector offers temperature sensors only",
-          sel.config == {"domain": "sensor", "device_class": "temperature"})
+        first = asyncio.run(fl.async_step_init(None))["data_schema"]
+        f2 = asyncio.run(fl.async_step_init(page1_input or first({})))
+        return fl, f2, {str(k.schema): k for k in f2["data_schema"].schema}
+
+    fl, f2, keys = second({})
+    check("page 1 leads to page 2", f2["type"] == "form" and f2["step_id"] == "sensors")
+    check("page 2 holds the sensors and switches", set(keys) == page2, str(set(keys) ^ page2))
+    check("sensors are optional without default",
+          all(isinstance(keys[k], vol.Optional) and isinstance(keys[k].default, vol.Undefined)
+              for k in sensors))
+    clean = f2["data_schema"]({})
+    check("defaults: log on, correction OFF, no sensor",
+          clean == {const.CONF_MINUTE_LOG: True, const.CONF_AUTO_CORRECTION: False}, str(clean))
+    res = asyncio.run(fl.async_step_sensors(clean))
+    check("both pages are saved together",
+          res["type"] == "create_entry" and set(res["data"]) == page1 | set(clean), str(res))
+
+    old = {const.CONF_HEATER_POWER: 4.2, const.CONF_BRINE_ENTITY: "sensor.a",
+           const.CONF_BRINE_OUT_ENTITY: "sensor.b", "cop_approach_k_c": 7.0}
+    fl, f2, keys = second(old)
+    check("upgrade: stored brine sensors are suggested on page 2",
+          keys[const.CONF_BRINE_ENTITY].description == {"suggested_value": "sensor.a"}
+          and keys[const.CONF_BRINE_OUT_ENTITY].description == {"suggested_value": "sensor.b"})
+    pick = {**clean, const.CONF_BRINE_ENTITY: "sensor.a", const.CONF_HOUSE_ENTITY: "sensor.h",
+            const.CONF_SOLAR_ENTITY: "sensor.s"}
+    res = asyncio.run(fl.async_step_sensors(f2["data_schema"](pick)))
+    check("page 1 values survive page 2", res["data"][const.CONF_HEATER_POWER] == 4.2)
+    check("a cleared sensor is removed", const.CONF_BRINE_OUT_ENTITY not in res["data"])
+    check("keys of old versions are dropped", "cop_approach_k_c" not in res["data"])
+    check("house and solar sensor are stored",
+          res["data"][const.CONF_HOUSE_ENTITY] == "sensor.h"
+          and res["data"][const.CONF_SOLAR_ENTITY] == "sensor.s")
+
+    fl, f2, keys = second({})
+    bad = asyncio.run(fl.async_step_sensors({**clean, const.CONF_AUTO_CORRECTION: True}))
+    check("correction without house sensor is refused",
+          bad["type"] == "form" and bad["errors"] == {const.CONF_AUTO_CORRECTION: "house_sensor_needed"})
+    bad = asyncio.run(fl.async_step_sensors(
+        {**clean, const.CONF_HOUSE_ENTITY: "sensor.x", const.CONF_SOLAR_ENTITY: "sensor.x"}))
+    check("same sensor twice is refused, input is kept",
+          bad["errors"] == {const.CONF_SOLAR_ENTITY: "same_sensor"}
+          and next(k for k in bad["data_schema"].schema if str(k.schema) == const.CONF_HOUSE_ENTITY
+                   ).description == {"suggested_value": "sensor.x"})
+    sel = {k: f2["data_schema"].schema[keys[k]].config["filter"][0] for k in sensors}
+    check("brine: temperature sensors only",
+          sel[const.CONF_BRINE_ENTITY] == {"domain": "sensor", "device_class": "temperature"})
+    check("house and solar: sensors in W or kW only",
+          sel[const.CONF_HOUSE_ENTITY] == sel[const.CONF_SOLAR_ENTITY]
+          == {"domain": "sensor", "unit_of_measurement": ["W", "kW"]})
     import json as _json
     for fn in ("strings.json", os.path.join("translations", "en.json")):
-        o = _json.load(open(os.path.join(COMPONENT, fn), encoding="utf-8"))["options"]["step"]["init"]
-        check(f"{fn}: label and help for exactly the form fields",
-              set(o["data"]) == expected == set(o["data_description"]))
-
-    submitted = {k: 1.0 for k in expected}
-    res = asyncio.run(flow.async_step_init(submitted))
-    check("submitting creates the options entry",
-          res["type"] == "create_entry", str(res))
-    check("every submitted option is persisted",
-          res["data"] == submitted, str(res.get("data")))
+        o = _json.load(open(os.path.join(COMPONENT, fn), encoding="utf-8"))["options"]
+        for step, want in (("init", page1), ("sensors", page2)):
+            check(f"{fn}: label and help for exactly the fields of {step}",
+                  set(o["step"][step]["data"]) == want == set(o["step"][step]["data_description"]))
+        check(f"{fn}: error texts", set(o["error"]) == {"house_sensor_needed", "same_sensor"})
 
     # The reload is the framework's job now.
     base_names = {c.__name__ for c in type(flow).__mro__}
