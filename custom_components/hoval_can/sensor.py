@@ -23,7 +23,7 @@ from .const import (
     DOMAIN, PERSISTENT_DPIDS, SENSOR_DESCRIPTIONS,
     DP_MODULATION, DP_THERMAL_POWER, DP_OPMSG, DP_HP_POWER, DP_STATUS_HC,
     MODEL_INPUT_DPIDS,
-    WEAR_STATUS_OPTIONS, calibration_signal, connection_signal, cooling_signal, dp_signal, health_signal, monthly_signal,
+    BRINE_MONITOR_OPTIONS, WEAR_STATUS_OPTIONS, brine_monitor_signal, calibration_signal, connection_signal, cooling_signal, dp_signal, health_signal, monthly_signal,
     heater_signal,
 )
 from .coordinator import HovalCANCoordinator, HovalConfigEntry
@@ -88,6 +88,9 @@ async def async_setup_entry(
             HovalCalibrationJumpsSensor(coord, entry),
             HovalWearStatusSensor(coord, entry),
         ]
+    # Brine monitor (v0.5.8): only with a brine outlet sensor.
+    if getattr(coord, "brine_monitor", None) is not None:
+        entities.append(HovalBrineMonitorSensor(coord, entry))
     async_add_entities(entities)
 
 
@@ -1330,7 +1333,43 @@ class HovalWearStatusSensor(HovalCalibrationBase):
 
     @property
     def extra_state_attributes(self):
-        return {k: v for k, v in self._tracker.wear.items() if k != "status"}
+        t = self._tracker
+        return {**{k: v for k, v in t.wear.items() if k != "status"},
+                "sudden_changes": list(t.events), "basis": t.basis}
+
+
+class HovalBrineMonitorSensor(SensorEntity):
+    """normal / watch / check, unknown without a valid reading (v0.5.8)."""
+    _attr_has_entity_name = True
+    _attr_should_poll     = False
+    _attr_name = "Brine Monitor"
+    _attr_icon = "mdi:snowflake-alert"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(BRINE_MONITOR_OPTIONS)
+
+    def __init__(self, coord: HovalCANCoordinator, entry: ConfigEntry) -> None:
+        self._monitor = coord.brine_monitor
+        self._entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_brine_monitor"
+        self._attr_device_info = _device_info(entry)
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(async_dispatcher_connect(
+            self.hass, brine_monitor_signal(self._entry.entry_id), self._update))
+
+    @callback
+    def _update(self) -> None:
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self):
+        return self._monitor.model.status
+
+    @property
+    def extra_state_attributes(self):
+        m = self._monitor.model
+        return {"brine_out": m.value, "lowest_while_running": m.lowest,
+                "lowest_at": m.lowest_at, "episodes": list(m.episodes[-5:])}
 
 
 class HovalDiagnosticSensor(SensorEntity):

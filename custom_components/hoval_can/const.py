@@ -171,6 +171,7 @@ DP_WEZ_CYCLES      = 2080    # WEZ Switch Cycles     U32 counter   ← health in
 DP_HEATING_PROGRAM = 502     # Active Heating Program STR          ← health gate
 
 DP_OPMSG           = 20053   # WEZ operating message U8 (1 = compressor running)
+DP_RETURN_TEMP     = 8       # return temperature, S16 dec=1 °C (entity key: power_limit)
 DP_HP_POWER        = 30      # Heat Pump Power U8 % (60/254) = live compressor
                              # modulation, polled every few seconds (v0.5.4)
                              # polled by the gateway every ~75 s ← v0.5.0 on/off source
@@ -213,6 +214,9 @@ HC_STATUS_HEATING = 1   # v0.5.5: heating demand — circuit pump runs, also in
 # real draw on cold days HIGHER than modelled → model_in_range flag above
 # SH_VALIDATED_MAX_MODULATION. v0.5.2: the first effect is now fitted from
 # autumn field data up to 73 % (MODEL_LOAD_K below); brine sag is still open.
+# Raise by one with EVERY change of model_elec_kw or brine_correction_k (v0.5.8):
+# the calibration then recalculates its records instead of reading the change as wear.
+MODEL_FORMULA: int         = 1
 MODEL_Q_AT_MIN_KW: float   = 7.1     # kW_th at 30 % modulation, 16.5 °C brine
 MODEL_Q_PER_PCT_KW: float  = 0.186   # kW_th per % modulation
 MODEL_MIN_MODULATION: float = 30.0   # % — lowest value ever observed running
@@ -723,3 +727,33 @@ WEAR_SUDDEN: float             = 0.05
 WEAR_SUDDEN_SIGMAS: float      = 3.5
 WEAR_SUDDEN_MIN_MONTHS: int    = 3
 WEAR_STATUS_OPTIONS            = ("learning", "normal", "watch", "check")
+
+# ── v0.5.8 ─────────────────────────────────────────────────────────────────
+# Values without an entity: (function group, function number, DpId). They are
+# only logged and shown in the diagnostics until their meaning is confirmed.
+RAW_HEAT_TOTAL                 = (10, 1, 29050)   # very probably lifetime heat, kWh
+RAW_HOURS                      = (10, 1, 2081)    # operating hours
+RAW_PUMP_SPEED                 = (60, 254, 22)    # probably main pump speed, unit open
+RAW_GROUPS                     = (1, 2, 10, 60)   # heating, hot water, heat generator
+RAW_MAX_KEYS: int              = 300
+CAL_DONE_MARGIN: int           = 30       # last minutes wait for the next night
+CAL_NEAR_MIN: int              = 16       # another change this close → jump marked
+WEAR_EVENTS_MAX: int           = 50
+# Brine monitor (brine_monitor.py): a message, not a protection. Provisional
+# limits, chosen by the author, not by Hoval.
+BRINE_WATCH_C: float           = 5.0
+BRINE_WATCH_S: float           = 300.0
+BRINE_CHECK_C: float           = 4.0
+BRINE_CHECK_S: float           = 180.0
+BRINE_CLEAR_C: float           = 6.0
+BRINE_CLEAR_S: float           = 600.0
+BRINE_MONITOR_GAP_S: float     = 180.0    # longer pause between readings → restart timers
+BRINE_MONITOR_INTERVAL_S: int  = 30
+BRINE_MONITOR_OPTIONS          = ("normal", "watch", "check")
+BRINE_MONITOR_STORE: str       = "brine_monitor"
+BRINE_EPISODES_MAX: int        = 20
+
+
+def brine_monitor_signal(entry_id: str) -> str:
+    """Dispatcher signal: brine monitor evaluated (v0.5.8)."""
+    return f"{DOMAIN}_{entry_id}_brine_monitor"

@@ -710,6 +710,10 @@ class HealthTracker:
         blind = any(is_restored(d) for d in HEALTH_FRESH_REQUIRED)
         if not blind and (time.monotonic() - self._start_mono) < HEALTH_SETTLE_S:
             blind = any(is_restored(d) for d in HEALTH_SETTLE_REQUIRED)
+        # v0.5.8: an operating state that was never received is unknown, not
+        # "idle" or "heating".
+        blind = blind or any(self._coord.get_value(d) is None for d in (
+            DP_MODULATION, DP_STATUS_WW, DP_STATUS_HC))
         if blind and not self._blind_logged:
             self._blind_logged = True
             _LOGGER.debug(

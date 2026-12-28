@@ -59,8 +59,28 @@ async def async_get_config_entry_diagnostics(
         else {"mode": "off, no house load sensor selected"}
     )
 
-    return async_redact_data(
+    brine_tracker = getattr(coord, "brine_monitor", None)
+    brine: dict[str, Any] = (
+        brine_tracker.snapshot() if brine_tracker is not None
+        else {"status": "off, no brine outlet sensor selected"}
+    )
+
+    data = async_redact_data(
         {"entry": entry_info, "coordinator": snapshot, "health": health,
-         "monthly": monthly, "calibration": calibration},
+         "monthly": monthly, "calibration": calibration, "brine_monitor": brine},
         TO_REDACT,
     )
+    # v0.5.8: the address is also part of the title and of error messages.
+    return _without_host(data, str(entry.data.get("host") or ""))
+
+
+def _without_host(data: Any, host: str) -> Any:
+    if not host:
+        return data
+    if isinstance(data, str):
+        return data.replace(host, "**REDACTED**")
+    if isinstance(data, dict):
+        return {k: _without_host(v, host) for k, v in data.items()}
+    if isinstance(data, (list, tuple)):
+        return [_without_host(v, host) for v in data]
+    return data

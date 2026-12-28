@@ -6,6 +6,7 @@ import logging
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
+from .brine_monitor import BrineMonitor
 from .calibration_tracker import CalibrationTracker
 from .coordinator import HovalCANCoordinator, HovalConfigEntry
 from .health import HealthTracker
@@ -37,6 +38,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: HovalConfigEntry) -> boo
         calibration = CalibrationTracker(hass, entry, coordinator)
         await calibration.async_start()
         coordinator.calibration_tracker = calibration
+    # Brine monitor (v0.5.8): only with a brine outlet sensor.
+    if coordinator.brine_out_entity_id is not None:
+        monitor = BrineMonitor(hass, entry, coordinator)
+        await monitor.async_start()
+        coordinator.brine_monitor = monitor
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     # Entities are now subscribed to dispatcher signals — replay any state
@@ -69,5 +75,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: HovalConfigEntry) -> bo
         )
         if calibration is not None:
             await calibration.async_stop()
+        monitor: BrineMonitor | None = getattr(coordinator, "brine_monitor", None)
+        if monitor is not None:
+            await monitor.async_stop()
         await coordinator.async_stop()
     return unloaded

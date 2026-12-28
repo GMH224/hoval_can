@@ -38,7 +38,7 @@
           "cooling_power_w": "Kept for backward compatibility of its own history. No longer added to Total Electrical Power/Energy — the brine and heating-circuit pump power below now cover the same pumps during passive cooling.",
           "source_temp_c": "Tuning value of the electrical model, not the real brine temperature. Leave it at 16.5 °C: entering the measured brine temperature makes the power read too high. If you have a brine sensor, select it on page 2. Also used by the health index.",
           "brine_pump_power_w": "Ground-loop circulation pump power. Runs whenever the compressor is active or during passive cooling. Same class of high-efficiency pump as the heating-circuit pump per Hoval's spec sheet — treat as an estimate unless measured. Default 30 W.",
-          "heating_pump_power_w": "Heating-circuit circulation pump power. Runs with the compressor, during passive cooling, and between compressor runs while the circuit has heating demand. Nameplate dynamic range is 4-40 W; default 20 W.",
+          "heating_pump_power_w": "Heating-circuit circulation pump power. Runs with the compressor, during passive cooling, and between compressor runs while the circuit has heating demand. Many pumps show their power in watts on the display. Nameplate range is 4-40 W; default 20 W.",
           "standby_power_w": "Baseline standby draw (controller electronics + 3-way valve actuator) — always added while the unit is powered, independent of heat pump/DHW/cooling state. Default 12 W."
         }
       },
@@ -55,7 +55,7 @@
         },
         "data_description": {
           "brine_temp_entity": "Any Home Assistant temperature sensor on the line coming FROM the borehole (Vorlauf). Leave empty if you have none. Colder brine than 11.5 °C while running raises the calculated power (about 2.4 % per °C) and lowers the COP. Only readings after 10 minutes of compressor operation are used; if the sensor fails, the last good value is kept for 24 hours, then no correction is applied.",
-          "brine_out_temp_entity": "Any Home Assistant temperature sensor on the line going BACK to the borehole (Rücklauf). Only used for the monthly brine figures. Leave empty if you have none.",
+          "brine_out_temp_entity": "Any Home Assistant temperature sensor on the line going BACK to the borehole (Rücklauf). Only used for the monthly brine figures. Leave empty if you have none. Also switches on the Brine Monitor, which sends a message when the brine gets too cold.",
           "house_power_entity": "Power in W or kW used by the WHOLE house including the heat pump, no matter whether it comes from the grid, solar panels or battery. Not the grid meter alone. It should update at least once a minute. Used to compare the calculated heat pump power with reality. Leave empty to switch the calibration off.",
           "solar_power_entity": "Total power of all solar panels in W or kW. Only used to skip measurements in strong sun (2 kW or more), when the house consumption is less accurate. Leave empty if you have no panels.",
           "minute_log": "Keeps the measured values for 13 months in the folder hoval_can_log of your Home Assistant configuration, one small file per day. It shows when you are at home, so do not publish it. Only used with a house consumption sensor. When off, only the last days needed for the nightly evaluation are kept.",

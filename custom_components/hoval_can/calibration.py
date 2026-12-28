@@ -30,6 +30,7 @@ from typing import Any, Iterable, Sequence
 
 from .const import (
     BRINE_REF_C, CAL_BRINE_PRIOR, CAL_BRINE_SLOPE_RANGE_K, CAL_CLEAN_SHARE,
+    CAL_DONE_MARGIN, CAL_NEAR_MIN, MODEL_FORMULA, brine_correction_k, model_elec_kw,
     CAL_EDGE_MIN_KW, CAL_FOLDS, CAL_HIGH_SPEED_PCT, CAL_JUMP_KEEP_DAYS,
     CAL_LIMIT, CAL_MAX_SOLAR_KW, CAL_MAX_STEP, CAL_MIN_DAYS, CAL_MIN_JUMPS, CAL_NOISE_CAP_KW,
     CAL_NOISE_FLOOR_KW, CAL_NOISE_SHARE, CAL_OUTLIER_KW, CAL_PRIOR,
@@ -64,10 +65,27 @@ class Minute:
     heater: float = 0.0                 # kW, electric heater
     pump: float = 0.0                   # kW, heating pump during a pause
     cooling: int = 0                    # passive cooling
+    # v0.5.8: not used by the calibration, kept for the health index
+    flow: float | None = None           # supply °C
+    ret: float | None = None            # return °C
+    heat: float | None = None           # Hoval's heat value, kW
+    heat_age: int | None = None         # minutes since it was received, None = old
+    heat_total: int | None = None       # Hoval's heat counter, raw
+    elec_total: int | None = None       # Hoval's electricity counter, kWh
+    starts: int | None = None
+    hours: int | None = None            # operating hours, raw
+    pump_speed: int | None = None       # raw, meaning not confirmed
+    tank: float | None = None           # hot water °C
+    hc: int | None = None               # heating circuit status
+    hw: int | None = None               # hot water status
+    brine_used: float | None = None     # brine the reference was calculated with
+    source: float | None = None         # source temperature setting
+    formula: int | None = None          # MODEL_FORMULA of `ref`
 
 
 MINUTE_FIELDS = tuple(f.name for f in fields(Minute))
-_INT_FIELDS = {"t", "on", "water", "live", "cooling"}
+_INT_FIELDS = {"t", "on", "water", "live", "cooling", "heat_age", "heat_total",
+               "elec_total", "starts", "hours", "pump_speed", "hc", "hw", "formula"}
 _DEFAULTS = {f.name: f.default for f in fields(Minute)}
 
 
@@ -105,6 +123,37 @@ def minute_from_row(header: Sequence[str], line: str) -> Minute | None:
         return None
 
 
+def basis_key(source_c: float, pump_kw: float, brine: bool, solar: bool) -> str:
+    """Everything the reference depends on besides the measured values. Results
+    are only comparable with the same key."""
+    return (f"formula {MODEL_FORMULA}, source {source_c:g} °C, pump "
+            f"{1000 * pump_kw:.0f} W, brine {'on' if brine else 'off'}, "
+            f"solar {'on' if solar else 'off'}")
+
+
+def to_basis(minutes: Iterable[Minute], source_c: float, pump_kw: float,
+             brine: bool, held: float | None = None) -> float | None:
+    """Bring logged minutes to the present formula and settings (in place).
+
+    Lines of v0.5.7 have no source, formula or brine_used: they were written with
+    formula 1; the source is taken as unchanged; the brine is the last logged one.
+    Returns the last brine value for the next call."""
+    for m in minutes:
+        held = m.brine_used if m.brine_used is not None else (
+            m.brine_in if m.brine_in is not None else held)
+        if m.pump > 0.0:
+            m.pump = pump_kw
+        had_brine = m.brine_used is not None or (m.formula is None and held is not None)
+        same = ((m.formula or 1) == MODEL_FORMULA
+                and (m.source is None or abs(m.source - source_c) < 0.01)
+                and (brine or not had_brine))
+        if m.on and not same and m.speed is not None and m.t_gen is not None:
+            shift = brine_correction_k(held) if brine and held is not None else 0.0
+            m.ref = model_elec_kw(m.speed, m.t_gen, source_c + shift)
+            m.formula, m.source = MODEL_FORMULA, source_c
+    return held
+
+
 # ── Jumps ─────────────────────────────────────────────────────────────────
 @dataclass
 class Jump:
@@ -118,6 +167,7 @@ class Jump:
     noise: float                        # unrest of the house, kW
     brine: float | None = None          # brine inlet, °C
     outdoor: float | None = None
+    near: int = 0                       # another change within CAL_NEAR_MIN (v0.5.8)
 
     @property
     def day(self) -> int:
@@ -144,8 +194,8 @@ def jump_to_list(j: Jump) -> list[Any]:
 
 
 def jump_from_list(raw: Any) -> Jump | None:
-    if not isinstance(raw, (list, tuple)) or len(raw) != len(JUMP_FIELDS):
-        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) not in (9, len(JUMP_FIELDS)):
+        return None                     # 9 = stored by v0.5.7, without `near`
     if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in raw[:7]):
         return None
     j = Jump(*raw)
@@ -195,7 +245,7 @@ def find_jumps(
     """Usable jumps later than minute `after`.
 
     Returns (jumps, reasons why others were left out, last minute examined).
-    The last EDGE_AFTER minutes are left for the next call, so a run in
+    The last CAL_DONE_MARGIN minutes are left for the next call, so a run in
     progress is simply finished the next time."""
     by_t = {m.t: m for m in minutes}
     if not by_t:
@@ -211,7 +261,7 @@ def find_jumps(
     places += [(i, 1) for i in _speed_changes(grid, n)]
     jumps: list[Jump] = []
     left_out: dict[str, int] = {}
-    done = max(after, t1 - EDGE_AFTER)
+    done = max(after, t1 - CAL_DONE_MARGIN)
     for i, kind in sorted(places):
         t = t0 + i
         if t <= after or t > done:
@@ -220,6 +270,10 @@ def find_jumps(
         if isinstance(j, str):
             left_out[j] = left_out.get(j, 0) + 1
         else:
+            # Marked, not rejected: the model step uses the same minutes, so both
+            # changes are in it. Rejecting them cost 40 % of the jumps, changed
+            # heating by 0.1 points and doubled the uncertainty at high speed.
+            j.near = int(any(0 < abs(k - i) <= CAL_NEAR_MIN for k, _ in places))
             jumps.append(j)
     return jumps, left_out, done
 
@@ -602,17 +656,20 @@ def _regress(rows: list[tuple[float, list[float], float]], prior: Sequence[float
     return th, [[c * scale for c in r] for r in cov]
 
 
-def wear_status(months: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def wear_status(months: Sequence[dict[str, Any]], basis: str | None = None) -> dict[str, Any]:
     """Drift of the monthly deviation against the frozen reference model.
 
     deviation = level(heating | hot water) + brine effect + drift · years.
     Without the brine term, seasons look like wear (70 % false alarms in the
     simulation against 2 % with it)."""
     obs = []                                    # (month, value, x, sigma)
-    good = [m for m in months if m.get("days_covered", 0) >= WEAR_MIN_COVERAGE_DAYS
+    # Months of another formula or setting would look like wear (v0.5.8).
+    same = [m for m in months if basis is None or m.get("basis") == basis]
+    good = [m for m in same if m.get("days_covered", 0) >= WEAR_MIN_COVERAGE_DAYS
             and m.get("month_only")]
     out: dict[str, Any] = {"status": "learning", "months": len(good),
                            "months_needed": WEAR_MIN_MONTHS,
+                           "months_other_basis": len(months) - len(same),
                            "drift_per_year": None, "drift_total": None, "sudden": None}
     if not good:
         return out

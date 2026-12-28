@@ -23,7 +23,7 @@ from .const import (
     CONF_COOLING_POWER, DEFAULT_COOLING_POWER_W,
     CONF_SOURCE_TEMP, DEFAULT_SOURCE_TEMP_C,
     CONF_BRINE_ENTITY, CONF_BRINE_OUT_ENTITY, CONF_HOUSE_ENTITY, CONF_SOLAR_ENTITY,
-    BRINE_SETTLE_S, BRINE_STALE_S, BRINE_HOLD_S,
+    BRINE_SETTLE_S, BRINE_STALE_S, BRINE_HOLD_S, RAW_GROUPS, RAW_MAX_KEYS,
     BRINE_MIN_VALID_C, BRINE_MAX_VALID_C,
     CONF_BRINE_PUMP_POWER, DEFAULT_BRINE_PUMP_POWER_W,
     CONF_HEATING_PUMP_POWER, DEFAULT_HEATING_PUMP_POWER_W,
@@ -102,6 +102,8 @@ class HovalCANCoordinator:
         self._host: str  = entry.data["host"]
         self._port: int  = entry.data.get("port", DEFAULT_PORT)
         self._data: dict[int, Any] = {}
+        # v0.5.8: (group, number, DpId) → [last, min, max, received, changes]
+        self._raw: dict[tuple[int, int, int], list[int]] = {}
         # ── Hot-path caches (v0.3.2 optimisation — behaviour-neutral) ──────
         # dp_signal() builds an f-string; _update_dp runs for every decoded
         # frame (~every 2 s, plus replay bursts), so the per-dpid signal
@@ -833,6 +835,11 @@ class HovalCANCoordinator:
             },
             "datapoints_seen": len(self._data),
             "last_values": named,
+            "received_without_entity": {
+                f"{fg}/{fn}/{dp}": {"last": v[0], "min": v[1], "max": v[2],
+                                    "received": v[3], "changes": v[4]}
+                for (fg, fn, dp), v in sorted(self._raw.items())
+            },
         }
 
     @property
@@ -1182,6 +1189,8 @@ class HovalCANCoordinator:
         group = struct.unpack(">H", s[6:8])[0]
         dp_id = struct.unpack(">H", s[8:10])[0]
         val   = s[10:]
+        if cmd == CMD_READ_RESP_BE:
+            self._note_raw((group >> 8) & 0x7F, group & 0xFF, dp_id, val)
 
         if cmd == CMD_READ_RESP_LE:
             if not (group & 0x8000):
@@ -1228,6 +1237,35 @@ class HovalCANCoordinator:
         value = _decode_numeric(val, desc.typename, desc.decimal, little_endian)
         if value is not None:
             self._update_dp(dp_id, value)
+
+    def _note_raw(self, fg: int, fn: int, dp_id: int, val: bytes) -> None:
+        """Keep the last number of values that have no entity (v0.5.8), so new
+        ones are found in the diagnostics without a separate recording. Texts and
+        long values are left out: they can contain names or serial numbers."""
+        if fg not in RAW_GROUPS or len(val) not in (1, 2, 4) or dp_id >= 64000:
+            return
+        desc = SENSOR_BY_DPID.get(dp_id)
+        if desc is not None and (desc.source is None or desc.source == (fg, fn)):
+            return
+        value = int.from_bytes(val, "big", signed=len(val) == 2)
+        old = self._raw.get((fg, fn, dp_id))
+        if old is None:
+            if len(self._raw) < RAW_MAX_KEYS:
+                self._raw[(fg, fn, dp_id)] = [value, value, value, 1, 0]
+            return
+        old[4] += int(value != old[0])
+        old[0], old[1], old[2] = value, min(old[1], value), max(old[2], value)
+        old[3] += 1
+
+    def raw_value(self, key: tuple[int, int, int]) -> int | None:
+        """Last raw number of a value without an entity."""
+        found = self._raw.get(key)
+        return None if found is None else found[0]
+
+    def age_s(self, dp_id: int) -> float | None:
+        """Seconds since a datapoint was received; None = not since the start."""
+        at = self._rx_at.get(dp_id)
+        return None if at is None else self._now() - at
 
     def is_restored(self, dp_id: int) -> bool:
         """True if this dp_id's value was seeded from the Store at startup

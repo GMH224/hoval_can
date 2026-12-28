@@ -16,6 +16,11 @@ executor, not in the event loop.
 Files: <config>/hoval_can_log/<entry id>/
   minutes_YYYY-MM-DD.csv(.gz)   one line per minute, UTC days, 13 months
   jumps.csv                     one line per usable jump, kept for ever
+  jumps_until_YYYY-MM-DD.csv    jumps of an earlier formula or setting (v0.5.8)
+
+Basis (v0.5.8): formula version, source temperature, pump power and sensors in
+use. When it changes, all jumps and months still covered by the minute log are
+recalculated in the background; older months are kept but no longer used for wear.
 They contain the load profile of the house: never publish them, never put them
 under www.
 """
@@ -43,7 +48,10 @@ from .const import (
     CAL_BUFFER_MIN, CAL_HOUSE_MAX_KW, CAL_HOUSE_STALE_S, CAL_LOG_DIR,
     CAL_LOG_FLUSH_S, CAL_LOG_KEEP_DAYS, CAL_LOG_KEEP_DAYS_OFF, CAL_NIGHT_HOUR,
     CAL_STORE_SUFFIX, CONF_AUTO_CORRECTION, CONF_MINUTE_LOG, DOMAIN,
-    DP_HEAT_GEN, DP_OUTDOOR_TEMP, MONTHLY_HISTORY_MAX, STORAGE_VERSION,
+    DP_DHW_ACTUAL, DP_FLOW_TEMP, DP_HEAT_GEN, DP_OUTDOOR_TEMP, DP_RETURN_TEMP,
+    DP_STATUS_HC, DP_STATUS_WW, DP_THERMAL_POWER, DP_WEZ_CYCLES,
+    DP_WEZ_ELEC_TOTAL, MODEL_FORMULA, MONTHLY_HISTORY_MAX, RAW_HEAT_TOTAL,
+    RAW_HOURS, RAW_PUMP_SPEED, STORAGE_VERSION, WEAR_EVENTS_MAX,
     calibration_signal,
 )
 from .monthly import Figure, statistic_id, write_statistics
@@ -65,12 +73,12 @@ class MinuteFiles:
 
     def __init__(self, folder: str) -> None:
         self.folder = folder
+        self._checked: set[str] = set()     # files whose header is known to fit
 
     def _path(self, day: date) -> str:
         return os.path.join(self.folder, f"minutes_{day.isoformat()}.csv")
 
-    @staticmethod
-    def _append(path: str, header: str, lines: list[str]) -> None:
+    def _append(self, path: str, header: str, lines: list[str]) -> None:
         text = "".join(x + "\n" for x in lines)
         size = os.path.getsize(path) if os.path.exists(path) else 0
         if size == 0:
@@ -80,6 +88,14 @@ class MinuteFiles:
                 fh.seek(-1, os.SEEK_END)
                 if fh.read(1) != b"\n":
                     text = "\n" + text
+            if path not in self._checked:
+                # After an update the columns may differ: start a new block with
+                # its own header, the reader handles several per file.
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    last = [x.strip() for x in fh if x.startswith("t,")][-1:]
+                if last != [header]:
+                    text = "\n" * text.startswith("\n") + header + "\n" + text.lstrip("\n")
+        self._checked.add(path)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(text)
 
@@ -98,6 +114,30 @@ class MinuteFiles:
             self._append(os.path.join(self.folder, "jumps.csv"), _JUMP_HEADER,
                          [",".join("" if v is None else str(v) for v in cal.jump_to_list(j))
                           for j in jumps])
+
+    def days(self) -> list[date]:
+        """Days with a minute file, oldest first."""
+        out = set()
+        for name in os.listdir(self.folder) if os.path.isdir(self.folder) else ():
+            if name.startswith("minutes_") and name.endswith((".csv", ".csv.gz")):
+                try:
+                    out.add(date.fromisoformat(name[8:18]))
+                except ValueError:
+                    pass
+        return sorted(out)
+
+    def replace_jumps(self, jumps: list[cal.Jump], today: date) -> None:
+        """New jump file after a recalculation; the old one is kept."""
+        path = os.path.join(self.folder, "jumps.csv")
+        if os.path.exists(path):
+            old, n = os.path.join(self.folder, f"jumps_until_{today.isoformat()}"), 1
+            name = old + ".csv"
+            while os.path.exists(name):
+                n += 1
+                name = f"{old}_{n}.csv"
+            os.replace(path, name)
+        self._checked.discard(path)
+        self.append_jumps(jumps)
 
     def tidy(self, today: date, keep_days: int) -> None:
         """Compress finished days, delete days older than keep_days."""
@@ -208,6 +248,13 @@ class CalibrationTracker:
         self.reasons: dict[str, str] = {}
         self.left_out: dict[str, int] = {}  # this month
         self.wear: dict[str, Any] = cal.wear_status([])
+        self.events: list[dict[str, Any]] = []  # sudden changes, never removed (v0.5.8)
+        self.basis = ""                     # basis of the stored results (v0.5.8)
+        self.recalculated: str | None = None
+        self.now_basis = cal.basis_key(
+            coordinator.source_temp_c, coordinator.heating_pump_kw,
+            coordinator.brine_entity_id is not None,
+            coordinator.solar_entity_id is not None)
         # derived / runtime
         self.estimate = cal.Estimate()
         self.brine: dict[str, float | None] = {}
@@ -248,6 +295,7 @@ class CalibrationTracker:
         try:
             self.minutes = await self.hass.async_add_executor_job(
                 self._files.load, since, now.date())
+            self._to_basis(self.minutes)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Hoval CAN calibration: could not read the minute log (%s)", err)
         self._refresh(await self.hass.async_add_executor_job(
@@ -261,6 +309,9 @@ class CalibrationTracker:
             # Home Assistant does not unload entries when it shuts down.
             self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._async_shutdown),
         ]
+        if self.basis != self.now_basis:
+            self._entry.async_create_background_task(
+                self.hass, self._async_recalculate(), "hoval_can recalculation")
 
     async def async_stop(self) -> None:
         for unsub in self._unsubs:
@@ -286,7 +337,8 @@ class CalibrationTracker:
             "done": self.done, "month": self.month, "covered": self.covered,
             "months": self.months, "correction": self.correction,
             "reasons": self.reasons, "left_out": self.left_out, "wear": self.wear,
-            "last_run": self.last_run,
+            "last_run": self.last_run, "events": self.events,
+            "basis": self.basis, "recalculated": self.recalculated,
         }
 
     def _from_store(self, d: dict[str, Any]) -> None:
@@ -304,7 +356,92 @@ class CalibrationTracker:
         self.reasons = dict(d.get("reasons") or {})
         self.left_out = dict(d.get("left_out") or {})
         self.last_run = d.get("last_run")
-        self.wear = cal.wear_status(self.months)
+        self.events = [e for e in d.get("events") or [] if isinstance(e, dict)]
+        self.basis = str(d.get("basis") or "")
+        self.recalculated = d.get("recalculated")
+        self.wear = cal.wear_status(self.months, self.now_basis)
+
+    # ── recalculation after a change of formula or settings (v0.5.8) ──────
+    def _to_basis(self, minutes: list[cal.Minute], held: float | None = None):
+        c = self._coord
+        return cal.to_basis(minutes, c.source_temp_c, c.heating_pump_kw,
+                            c.brine_entity_id is not None, held)
+
+    async def _async_recalculate(self) -> None:
+        async with self._lock:
+            try:
+                await self._async_recalculate_job()
+            except Exception:  # noqa: BLE001 — tried again in the night
+                _LOGGER.exception("Hoval CAN calibration: recalculation failed")
+
+    async def _async_recalculate_job(self) -> None:
+        """Caller holds the lock."""
+        if self.basis == self.now_basis:
+            return
+        await self._async_flush()
+        now = dt_util.utcnow()
+        t = int(now.timestamp() // 60)
+        tz = dt_util.get_default_time_zone()
+        this_month = _month_start(dt_util.as_local(now).strftime("%Y-%m"), tz)
+        before = (self.basis, len(self.jumps))
+        jumps, left_out, done, first = await self.hass.async_add_executor_job(
+            self._rebuild, this_month)
+        self.jumps, self.left_out = cal.prune(jumps, t), left_out
+        self.done = max(self.done, done)
+        changed = []
+        for i, rec in enumerate(self.months):
+            start, end = (_month_start(rec["month"], tz),
+                          _month_start(_next_month(rec["month"]), tz))
+            # Only if the log holds everything this month was made of.
+            if first is not None and first < end and (first <= start or i == 0):
+                self.months[i] = await self.hass.async_add_executor_job(
+                    cal.month_record, rec["month"], jumps, start, end,
+                    float(rec.get("days_covered") or 0.0))
+                self.months[i]["basis"] = self.now_basis
+                changed.append(self.months[i])
+        # A correction belongs to the reference it was found with.
+        self.correction, self.reasons = cal.no_correction(), {}
+        self.wear = cal.wear_status(self.months, self.now_basis)
+        self.basis = self.now_basis
+        self.recalculated = now.isoformat(timespec="minutes")
+        if changed and self._imported:
+            self._imported = write_statistics(self.hass, self._entry, FIGURES, changed)
+        self._refresh(await self.hass.async_add_executor_job(
+            self._evaluate, list(self.jumps), t))
+        await self._store.async_save(self._to_store())
+        try:
+            await self.hass.async_add_executor_job(
+                self._files.replace_jumps, jumps, now.date())
+        except OSError as err:
+            _LOGGER.warning("Hoval CAN calibration: files not writable (%s)", err)
+        _LOGGER.info("Hoval CAN calibration: recalculated for '%s' (was '%s'): "
+                     "%d jumps (were %d), %d of %d months", self.now_basis,
+                     before[0] or "v0.5.7", len(jumps), before[1], len(changed),
+                     len(self.months))
+        async_dispatcher_send(self.hass, calibration_signal(self._entry.entry_id))
+
+    def _rebuild(self, this_month: int):
+        """All jumps of the minute log, day by day (executor, little memory)."""
+        solar = self._coord.solar_entity_id is not None
+        jumps: list[cal.Jump] = []
+        left_out: dict[str, int] = {}
+        done, first, held, tail = 0, None, None, []
+        for day in self._files.days():
+            start = int(datetime(day.year, day.month, day.day,
+                                 tzinfo=timezone.utc).timestamp() // 60)
+            new = [m for m in self._files.load(start, day) if m.t < start + 1440]
+            if not new:
+                continue
+            first = new[0].t if first is None else first
+            held = self._to_basis(new, held)
+            block = [m for m in tail if m.t > start - 120] + new
+            found, lost, done = cal.find_jumps(block, done, solar)
+            jumps += found
+            if start >= this_month:
+                for k, n in lost.items():
+                    left_out[k] = left_out.get(k, 0) + n
+            tail = new
+        return jumps, left_out, done, first
 
     # ── every minute ──────────────────────────────────────────────────────
     def _read_house(self) -> float | None:
@@ -340,7 +477,31 @@ class CalibrationTracker:
                 m.brine_in, m.brine_out = c.read_brine_in_c(), c.read_brine_out_c()
         elif c.heating_pump_active and not c.pumps_active:
             m.pump = c.heating_pump_kw
+        m.brine_used, m.source, m.formula = c.brine_used_c, c.source_temp_c, MODEL_FORMULA
+        self._add_health_values(m)
         return m
+
+    def _add_health_values(self, m: cal.Minute) -> None:
+        """Values the calibration does not use (v0.5.8): Home Assistant deletes
+        them after about 10 days, a better health index needs a whole winter."""
+        c = self._coord
+
+        def num(dp_id: int, scale: float = 1.0, whole: bool = False):
+            v = c.get_value(dp_id)
+            if not isinstance(v, (int, float)):
+                return None
+            return round(v * scale) if whole else float(v)
+
+        m.flow, m.ret = num(DP_FLOW_TEMP), num(DP_RETURN_TEMP)
+        m.tank, m.heat = num(DP_DHW_ACTUAL), num(DP_THERMAL_POWER)
+        age = c.age_s(DP_THERMAL_POWER)
+        m.heat_age = None if age is None else int(age // 60)
+        m.elec_total = num(DP_WEZ_ELEC_TOTAL, 1000.0, True)
+        m.starts = num(DP_WEZ_CYCLES, 1.0, True)
+        m.hc, m.hw = num(DP_STATUS_HC, 1.0, True), num(DP_STATUS_WW, 1.0, True)
+        m.heat_total = c.raw_value(RAW_HEAT_TOTAL)
+        m.hours = c.raw_value(RAW_HOURS)
+        m.pump_speed = c.raw_value(RAW_PUMP_SPEED)
 
     @callback
     def _tick(self, now: datetime) -> None:
@@ -395,6 +556,7 @@ class CalibrationTracker:
     async def _async_night(self, now: datetime) -> None:
         async with self._lock:
             try:
+                await self._async_recalculate_job()     # if it failed at the start
                 await self._async_night_job(now)
             except Exception:  # noqa: BLE001 — sampling must go on
                 _LOGGER.exception("Hoval CAN calibration: nightly evaluation failed")
@@ -416,6 +578,7 @@ class CalibrationTracker:
             days = self.covered.pop(self.month, 0) / 1440.0
             if days > 0 or any(start <= j.t < end for j in jumps):
                 closed.append(await run(cal.month_record, self.month, jumps, start, end, days))
+                closed[-1]["basis"] = self.now_basis
             self.month = _next_month(self.month)
             self.left_out = {}
         self.jumps, self.done = jumps, done
@@ -424,7 +587,14 @@ class CalibrationTracker:
         if closed:
             self.months = (self.months + closed)[-MONTHLY_HISTORY_MAX:]
             before = self.wear
-            self.wear = await run(cal.wear_status, list(self.months))
+            self.wear = await run(cal.wear_status, list(self.months), self.now_basis)
+            if self.wear["sudden"] is not None:
+                # Kept for good: the status itself may calm down once the new
+                # level is part of the history.
+                self.events = (self.events + [{
+                    "month": closed[-1]["month"], "change_pct": self.wear["sudden"],
+                    "basis": self.now_basis, "found": now.isoformat(timespec="minutes"),
+                }])[-WEAR_EVENTS_MAX:]
             self._notify_wear(before)
             if self.auto:
                 await self._async_correct(jumps, _month_start(month, tz) - 1)
@@ -515,6 +685,10 @@ class CalibrationTracker:
             "correction": self.correction,
             "correction_reasons": self.reasons,
             "wear": self.wear,
+            "sudden_changes": self.events,
+            "basis": self.basis,
+            "recalculated": self.recalculated,
+            "jumps_with_neighbour": sum(j.near for j in self.jumps),
             "months": self.months[-14:],
             "statistics_written": self._imported,
         }
