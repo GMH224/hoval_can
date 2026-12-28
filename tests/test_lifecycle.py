@@ -212,7 +212,8 @@ def test_lifecycle() -> None:
         check("no house sensor: calibration not loaded",
               getattr(coord, "calibration_tracker", None) is None)
         hass3, entry3 = _hass(), _Entry()
-        entry3.options = {"house_power_entity": "sensor.house"}
+        entry3.options = {"house_power_entity": "sensor.house",
+                          "brine_out_temp_entity": "sensor.brine_out"}
         for i in range(3):
             ok = await mod.async_setup_entry(hass3, entry3)
             tr = entry3.runtime_data.calibration_tracker

@@ -82,7 +82,7 @@ def test_jumps():
     check("starts and stops have opposite signs",
           any(j.dy > 1 for j in js) and any(j.dy < -1 for j in js))
     check("brine and outdoor temperature are kept", all(j.brine == 11.5 and j.outdoor == 5.0 for j in js))
-    check("the last minutes wait for the next night", done == base[-1].t - K.EDGE_AFTER)
+    check("the last minutes wait for the next night", done == base[-1].t - const.CAL_DONE_MARGIN)
     parts, last = [], 0
     for end in (1440, 1500, 2200, 2880, 4320):
         more, _, last = K.find_jumps(base[max(0, end - 2000):end], last, False)
@@ -134,6 +134,59 @@ def test_jumps():
     check("speed changes need the live speed",
           not any(j.kind == 1 for j in K.find_jumps(ms2, 0, False)[0]))
     check("nothing to do", K.find_jumps([], 77, True) == ([], {}, 77))
+
+
+def test_near():
+    print("== neighbouring changes (v0.5.8) ==")
+    def m(i):
+        on = 60 <= i < 200
+        ref = 0.0 if not on else 1.25 if i < 73 else 2.4
+        return Minute(T0 + i, 0.5 + ref, 0.0, ref, ref, int(on), 0,
+                      (30.0 if i < 73 else 65.0) if on else None, int(on))
+    ms = [m(i) for i in range(300)]
+    js = K.find_jumps(ms, 0, False)[0]
+    check("start with a speed change 13 minutes later: both used, both marked; stop not",
+          [j.near for j in js] == [1, 1, 0] and abs(js[1].t - T0 - 73) <= 2,
+          [(j.t - T0, j.near) for j in js])
+    check("both changes are in the model step too",
+          all(abs(j.dy - j.heating) < 1e-9 for j in js), [(j.dy, j.heating) for j in js])
+    old = K.jump_to_list(js[0])[:9]
+    check("jumps stored by v0.5.7 can be read", K.jump_from_list(old).near == 0)
+
+
+def test_basis():
+    print("== basis: formula and settings (v0.5.8) ==")
+    mk = lambda **k: Minute(T0, 2.0, 0.0, **{**dict(ref=9.9, on=1, speed=40.0, t_gen=36.0), **k})
+    f = const.MODEL_FORMULA
+    m = mk(formula=f, source=16.5, brine_used=11.5)
+    K.to_basis([m], 16.5, .04, True)
+    check("same basis: the logged value stays", m.ref == 9.9)
+    m = mk(formula=f, source=16.5, brine_used=9.5)
+    K.to_basis([m], 14.0, .04, True)
+    check("other source temperature: recalculated with the logged brine",
+          near(m.ref, const.model_elec_kw(40, 36, 14.0 - 2.0), 1e-9) and m.source == 14.0)
+    m = mk(formula=f, source=16.5, brine_used=9.5)
+    K.to_basis([m], 16.5, .04, False)
+    check("brine sensor removed: recalculated without it",
+          near(m.ref, const.model_elec_kw(40, 36, 16.5), 1e-9))
+    m = mk(formula=f + 1, source=16.5)
+    K.to_basis([m], 16.5, .04, True)
+    check("other formula: recalculated", near(m.ref, const.model_elec_kw(40, 36, 16.5), 1e-9))
+    m = mk()
+    K.to_basis([m], 16.5, .04, True)
+    check("line of v0.5.7 stays as logged", m.ref == 9.9)
+    m = Minute(T0, 0.5, 0.0, 0.0, 0.0, 0, pump=.05)
+    K.to_basis([m], 16.5, .04, True)
+    check("pause: present pump power", m.pump == .04 and m.ref == 0.0)
+    ks = {K.basis_key(*a) for a in ((16.5, .04, True, True), (16.5, .05, True, True),
+          (16.0, .04, True, True), (16.5, .04, False, True), (16.5, .04, True, False))}
+    check("every setting changes the key", len(ks) == 5, ks)
+    ms = months(20)
+    for i, x in enumerate(ms):
+        x["basis"] = "new" if i >= 15 else "old"
+    w = K.wear_status(ms, "new")
+    check("wear: months of another basis are not mixed in",
+          w["months"] == 5 and w["months_other_basis"] == 15 and w["status"] == "learning", w)
 
 
 def test_fit():
@@ -517,6 +570,170 @@ def test_nights():
     tr.log_on = False
 
 
+def test_recalculate():
+    print("== recalculation after an update or a setting change (v0.5.8) ==")
+    start = int(datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp() // 60)
+    folder = tempfile.mkdtemp()
+    log = os.path.join(folder, const.CAL_LOG_DIR, "test_entry")
+    probe = tracker(folder)[1]
+    log = probe._files.folder
+    os.makedirs(log)
+    # Files exactly as v0.5.7 wrote them: 16 columns, pump logged as 50 W
+    # although the house really has a 40 W pump.
+    old = [n for n in K.MINUTE_FIELDS][:16]
+    ms = house(45, (0.0, 0.0, 0.0), seed=21, t0=start, pump=0.04)
+    by = {}
+    for m in ms:
+        if m.pump:
+            m.pump = 0.05
+        by.setdefault((m.t - start) // 1440, []).append(m)
+    for d, rows in by.items():
+        day = date(2026, 12, 28) + timedelta(days=d)
+        text = "\n".join([",".join(old)] + [",".join(K.minute_to_row(m).split(",")[:16]) for m in rows]) + "\n"
+        if d < 43:
+            with gzip.open(os.path.join(log, f"minutes_{day}.csv.gz"), "wt") as fh:
+                fh.write(text)
+        else:
+            open(os.path.join(log, f"minutes_{day}.csv"), "w").write(text)
+    open(os.path.join(log, "jumps.csv"), "w").write("old file\n")
+    wrong = K.find_jumps(ms, 0, True)[0]
+    end = ms[-1].t
+    rec = K.month_record("2027-01", wrong, T._month_start("2027-01", tp._TZ), T._month_start("2027-02", tp._TZ), 31)
+    stored = {"jumps": [K.jump_to_list(j)[:9] for j in wrong], "done": end - 16, "month": "2027-02",
+              "covered": {"2027-02": 14000}, "months": [rec], "last_run": "x"}
+
+    async def go():
+        real = T.dt_util.utcnow
+        T.dt_util.utcnow = lambda: datetime.fromtimestamp((end + 2) * 60, timezone.utc)
+        try:
+            tp._FakeStore._backing.clear()
+            co, tr = tracker(folder, **{const.CONF_HEATING_PUMP_POWER: 40.0,
+                                        const.CONF_BRINE_ENTITY: "sensor.b"})
+            tasks = []
+            tr._entry.async_create_background_task = lambda h, c, n: tasks.append((n, c))
+            tr._store.async_load = lambda: _ret(stored)
+            await tr.async_start()
+            check("update of v0.5.7 data starts a recalculation",
+                  [n for n, _ in tasks] == ["hoval_can recalculation"], tasks)
+            check("minutes in memory already use 40 W", {m.pump for m in tr.minutes if m.pump} == {0.04})
+            n_before = len(tr.jumps)
+            await tasks[0][1]
+            return co, tr, n_before, tasks
+        finally:
+            T.dt_util.utcnow = real
+    co, tr, n, tasks = asyncio.run(go())
+    a, b = K.estimate(wrong, end).value["heating"], tr.estimate.value["heating"]
+    check("50 W instead of 40 W was a deviation of nearly 1 point, now gone",
+          a > 0.004 and abs(b) < 0.004 and a - b > 0.005, (a, b))
+    check("no jump lost", abs(len(tr.jumps) - n) <= 2, (n, len(tr.jumps)))
+    check("closed month recalculated with the new basis",
+          tr.months[0]["basis"] == tr.now_basis == tr.basis
+          and tr.months[0]["month_only"]["heating"]["value"] < rec["month_only"]["heating"]["value"] - 0.004)
+    names = sorted(os.listdir(log))
+    check("old jump file kept, new one written",
+          sum(x.startswith("jumps_until_") for x in names) == 1 and "jumps.csv" in names, names[:3])
+    check("recalculated once only", asyncio.run(_again(tr)) is None and tr.recalculated is not None)
+
+    # New columns go into an old file as a block with its own header.
+    day = date(2026, 12, 28) + timedelta(days=44)
+    m = Minute(end + 1, 1.0, flow=35.5, heat_total=50000, formula=1)
+    tr._files._checked.clear()
+    tr._files._append(tr._files._path(day), T._HEADER, [K.minute_to_row(m)])
+    tr._files._append(tr._files._path(day), T._HEADER, [K.minute_to_row(Minute(end + 2, 1.1, starts=7))])
+    text = open(tr._files._path(day)).read()
+    got = tr._files.load(end - 5, day)
+    check("old and new lines of one day are both read",
+          text.count("t,house") == 2 and got[-2].flow == 35.5 and got[-2].heat_total == 50000
+          and got[-1].starts == 7 and got[-3].house is not None and got[-3].flow is None, len(got))
+
+    # Without a log nothing old is mixed in.
+    async def nolog():
+        tp._FakeStore._backing.clear()
+        co, t2 = tracker(tempfile.mkdtemp())
+        t2._from_store(stored)
+        await t2._async_recalculate()
+        return t2
+    t2 = asyncio.run(nolog())
+    check("no minute log: old jumps are dropped, the month is kept but not used for wear",
+          t2.jumps == [] and len(t2.months) == 1 and t2.wear["months"] == 0
+          and t2.wear["months_other_basis"] == 1)
+
+
+async def _ret(x):
+    return x
+
+
+async def _again(tr):
+    before = tr.recalculated
+    await tr._async_recalculate()
+    assert tr.recalculated == before
+
+
+def test_events():
+    print("== sudden changes are kept (v0.5.8) ==")
+    async def go():
+        tp._FakeStore._backing.clear()
+        co, tr = tracker(tempfile.mkdtemp())
+        said = []
+        tr._notify = lambda k, title, text: said.append(k)
+        tr.basis = tr.now_basis
+        ms = months(6, seed=3)
+        for i, m in enumerate(ms):
+            m["basis"] = tr.now_basis
+        tr.months, tr.month = ms, "2027-07"
+        tr.wear = K.wear_status(ms, tr.now_basis)
+        real = K.month_record
+        val = [0.12]
+        def rec(month, *a):
+            r = months(1)[0]
+            r["month"] = month
+            r["month_only"] = {k: {"value": val[0], "error": .004, "brine": 11.5} for k in ("heating", "hot_water")}
+            return r
+        K.month_record = rec
+        try:
+            for mon in range(8, 13):
+                tr.covered = {f"2027-{mon - 1:02d}": 40000}
+                await tr._async_night(datetime(2027, mon, 1, 22, 1, tzinfo=timezone.utc))
+        finally:
+            K.month_record = real
+        return tr, said
+    tr, said = asyncio.run(go())
+    check("event stored with month, size, direction and basis",
+          tr.events and tr.events[0]["month"] == "2027-07" and tr.events[0]["change_pct"] > 8
+          and tr.events[0]["basis"] == tr.now_basis, tr.events)
+    check("later the status calms down, the event stays",
+          tr.wear["sudden"] is None and len(tr.events) >= 1, (tr.wear, len(tr.events)))
+    check("one message", said.count("sudden") == 1, said)
+    t2 = tracker(tempfile.mkdtemp())[1]
+    t2._from_store(json.loads(json.dumps(tr._to_store())))
+    check("event survives a restart", t2.events == tr.events)
+
+
+def test_health_values():
+    print("== extra log values (v0.5.8) ==")
+    co, tr = tracker(tempfile.mkdtemp())
+    co._set_connected(True)
+    co._handle_frame(tp._frame(0x42, 0x0A01, 29050, bytes.fromhex("0000c350"))[2:-2])
+    co._handle_frame(tp._frame(0x42, 0x3CFE, 22, bytes.fromhex("002a"))[2:-2])
+    for d, v in ((const.DP_HEAT_GEN, 36.0), (const.DP_FLOW_TEMP, 35.5), (const.DP_RETURN_TEMP, 33.0),
+                 (const.DP_THERMAL_POWER, 6.2), (const.DP_WEZ_ELEC_TOTAL, 12.5),
+                 (const.DP_WEZ_CYCLES, 8000), (const.DP_STATUS_HC, 1), (const.DP_STATUS_WW, 0),
+                 (const.DP_DHW_ACTUAL, 48.7), (const.DP_HP_POWER, 40)):
+        co._update_dp(d, v)
+    m = tr._sample(T0)
+    check("supply, return, heat, tank", (m.flow, m.ret, m.heat, m.tank) == (35.5, 33.0, 6.2, 48.7))
+    check("counters", (m.elec_total, m.starts, m.heat_total) == (12500, 8000, 50000), m)
+    check("pump speed raw, unknown hours stay empty", m.pump_speed == 42 and m.hours is None)
+    check("basis of the line", m.formula == const.MODEL_FORMULA and m.source == co.source_temp_c)
+    back = K.minute_from_row(K.MINUTE_FIELDS, K.minute_to_row(m))
+    check("complete line survives the file", back.heat_total == 50000 and back.heat_age == 0
+          and back.hc == 1 and near(back.ref, m.ref, 6e-4))
+    tr._add_health_values(e := Minute(T0))
+    co2, tr2 = tracker(tempfile.mkdtemp())
+    m2 = tr2._sample(T0)
+    check("nothing received yet: empty, no error", m2.heat is None and m2.starts is None)
+
+
 def test_robust():
     print("== failures ==")
     async def go():
@@ -565,8 +782,9 @@ def test_robust():
 
 
 def main() -> int:
-    for t in (test_jumps, test_fit, test_brine, test_correction, test_wear,
-              test_files, test_sample, test_nights, test_robust):
+    for t in (test_jumps, test_near, test_basis, test_fit, test_brine, test_correction, test_wear,
+              test_files, test_sample, test_nights, test_recalculate, test_events,
+              test_health_values, test_robust):
         t()
     print()
     print("RESULT: " + (f"{len(_F)} FAILED\n  - " + "\n  - ".join(_F) if _F else "ALL PASS"))
