@@ -1,7 +1,7 @@
 # Hoval CAN — Home Assistant Integration
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
-![Version](https://img.shields.io/badge/version-0.5.7-blue)
+![Version](https://img.shields.io/badge/version-0.5.8-blue)
 ![HA min version](https://img.shields.io/badge/HA-2026.11%2B-green)
 ![Tests](https://img.shields.io/badge/tests-531%20checks-brightgreen)
 
@@ -60,7 +60,7 @@ COP is **not** configurable — it follows from the electrical model (see below)
 
 ## Entities
 
-### Sensors (59, plus 5 with a house consumption sensor)
+### Sensors (59, plus 5 with a house consumption sensor and 1 with a brine outlet sensor)
 
 #### Temperatures (7)
 `outdoor_temp`, `room_temp`, `flow_temp`, `dhw_temp`, `heat_gen_temp`, `solar_storage_temp`\*, `circulation_temp`\*
@@ -199,7 +199,8 @@ solar power of 2 kW or more.
 - One stored value per month in the long-term statistics
   (`hoval_can:monthly_deviation_*`), like the other monthly figures.
 - The **heating pump** wattage matters here: it runs between compressor runs and
-  is part of every jump. 10 W too little shifts the heating result by almost 1 %.
+  is part of every jump. 10 W wrong shifts the heating result by almost 1 %. Many
+  pumps show their present power in watts on the display.
 
 ### Automatic correction
 
@@ -218,12 +219,44 @@ is reported as a notification as soon as three earlier complete months exist. Th
 limits come from a simulation, not from a real worn compressor: treat the status
 as a hint.
 
+### Changing settings or updating *(v0.5.8)*
+
+Every result belongs to a basis: formula version, source temperature, heating
+pump power and the sensors in use. When it changes, everything still covered by
+the minute log is recalculated in the background within seconds. Older months are
+kept, but the wear check no longer mixes them in. An automatic correction starts
+again from zero.
+
+A sudden change stays in the attribute `sudden_changes` of the wear status for
+good, even if the status itself calms down later.
+
 ### Files
 
 `<config>/hoval_can_log/<entry id>/`: one compressed file per finished day (about
-10 kB, 4 MB a year, deleted after 13 months) and `jumps.csv` (kept). They contain
+10 kB, 4 MB a year, deleted after 13 months) and `jumps.csv` (kept; `jumps_until_*.csv` after a recalculation). They contain
 the load profile of your house: **never publish them.** They are part of Home
 Assistant backups. The folder can be deleted at any time.
+
+---
+
+## Brine monitor *(optional, v0.5.8)*
+
+With a brine **outlet** sensor, the entity **Brine Monitor** watches the brine
+leaving the heat pump while the compressor runs:
+
+| State | Condition |
+|---|---|
+| `watch` | below 5 °C for 5 minutes |
+| `check` | below 4 °C for 3 minutes, replaces `watch` |
+| `normal` | again after 10 minutes above 6 °C |
+| unknown | no valid reading for an hour. Never shown as normal |
+
+One notification per episode and level. Attributes: present value, lowest value
+while running, last episodes.
+
+> **This is a message, not a protection.** The integration only listens and cannot
+> stop the heat pump. The limits are the author's choice, not Hoval's, and make
+> sense for circuits filled with water. With antifreeze, lower values are normal.
 
 ---
 
@@ -276,7 +309,7 @@ heating_pump_active = pumps_active OR heating circuit status == 1   (v0.5.5)
 elec_power    = brine_pump_kw (pumps_active) + heating_pump_kw (heating_pump_active)
 elec_energy  += elec_power × elapsed_hours
 ```
-Since v0.5.5 the heating pump also counts between compressor runs while the circuit has heating demand (metered step ~50 W). Otherwise both pumps share the same trigger: they run whenever the compressor is drawing (heating/DHW) *or* the heating circuit is in passive/free cooling, since passive cooling circulates the ground loop through the floor circuit with the compressor bypassed.
+Since v0.5.5 the heating pump also counts between compressor runs while the circuit has heating demand (metered step about 40 W). Otherwise both pumps share the same trigger: they run whenever the compressor is drawing (heating/DHW) *or* the heating circuit is in passive/free cooling, since passive cooling circulates the ground loop through the floor circuit with the compressor bypassed.
 
 ### Standby (new in v0.3.0)
 ```
@@ -481,6 +514,21 @@ Live CAN data always overwrites a restored value the moment it arrives. A corrup
 ---
 
 ## Changelog
+
+### v0.5.8 — Data for a better health index, brine monitor
+
+Power, energy, COP and all existing entities are unchanged.
+
+- **Minute log:** supply, return, heat value with age, tank, starts, status values,
+  lifetime counters and probably the pump speed. Needed for a better health index.
+- **Recalculation** after an update or a change of settings, so neither looks like
+  wear.
+- **Brine Monitor** (new entity, only with a brine outlet sensor).
+- **Sudden changes** are kept permanently. Jumps close to another change are marked.
+- **Health index:** an operating state that was never received counts as unobserved
+  instead of idle or heating.
+- **Diagnostics:** lists received values without an entity; the address is now also
+  removed from the title and from error messages.
 
 ### v0.5.7 — Calibration against the house meter (watch mode)
 

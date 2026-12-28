@@ -1,6 +1,6 @@
 # CLAUDE.md — Hoval CAN Integration Developer Context
 
-Version 0.5.7. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
+Version 0.5.8. Local-push HA integration for Hoval heat pumps via WLAN Gateway.
 Minimum Home Assistant: 2026.11. Verified in a real HA 2026.12.3 core.
 Read-only. TCP port 3113, proprietary CAN-BUS stream.
 Reference installation: Hoval UltraSource T comfort (13), B0/W35 13.3 kW,
@@ -21,7 +21,7 @@ and CONFIDENTIAL.md (data sources, entity names, dates).
   setpoint change: 20053 never, T_gen and 20052 every 15–30 min.
 - v0.5.5 calibration: `MODEL_ETA` 0.772 (= 0.795/1.03). `model_elec_kw` INCLUDES
   the pumps — never add them on top in analyses. Metering method that works:
-  median house load before AND after a run, interpolated, + ~50 W heating pump
+  median house load before AND after a run, interpolated, + heating pump (then taken as 50 W, really 40 W)
   (it runs through the pauses, so the baseline hides it). A 30th-percentile
   baseline makes the heat pump look ~75 W too big (source of the withdrawn
   "6 % low" finding, AUDIT_v0.5.4 F-03).
@@ -172,6 +172,29 @@ When testing in a real HA core, run from a folder WITHOUT its own
   after a winter and a summer with ≥ 3 K brine range.
 - Minute log: UTC days, plain CSV until the day after, then gz. Store holds 400
   days of jumps, `jumps.csv` holds all. Never put these files in the repository.
+
+## v0.5.8 additions
+
+- **`MODEL_FORMULA`: raise it with every change of `model_elec_kw` or
+  `brine_correction_k`.** The tracker compares `basis_key()` with the stored basis
+  and rebuilds jumps and months from the minute log (420 days: 5 s, 80 MB).
+- Minute columns after `cooling` are not used by the calibration. New columns: only
+  append. A file may contain several header lines; the reader handles that.
+- `Jump.near`: another change within 16 min. Marked, not rejected: rejecting cost
+  40 % of the jumps and doubled the high-speed uncertainty for no gain.
+- `coordinator._raw`: numbers of groups 1, 2, 10, 60 without an entity → diagnostics
+  and minute log. 10/1/29050 very probably lifetime heat in kWh, 10/1/2081 operating
+  hours, 60/254/22 probably pump speed. Confirm before showing them as entities.
+  Texts and long values are never kept (names, serial numbers).
+- DpId 8 (entity key `power_limit`, "%") is really the RETURN TEMPERATURE. Not
+  renamed: the unit change would break existing statistics.
+- `brine_monitor.py`: message only. Uses `last_reported`, not `last_changed`.
+- Health index, known limits (not changed): fixed source temperature; the judged day
+  is part of its own reference, so "high" is exceeded by 0.5 % of healthy days, not
+  1 %; Hoval's electricity counter misses a roughly constant part while running. For a
+  source correction use the brine INLET only: the outlet falls with a clogged filter
+  and would hide it.
+- The heat pump contains two more speed-controlled pumps (data sheet).
 
 ## COP (v0.5.5)
 
@@ -423,10 +446,10 @@ strings.json / translations/en.json   Options UI (7 fields as of v0.3.1)
    a more robust passive-cooling detection than the current single-status read.
 
 ## Tests
-`python3 tests/run_all.py` runs all seven suites (one subprocess each, since
-every suite installs its own `sys.modules` HA stubs). 651 checks (v0.5.7), exit 0 == pass.
+`python3 tests/run_all.py` runs all eight suites (one subprocess each, since
+every suite installs its own `sys.modules` HA stubs). 713 checks (v0.5.8), exit 0 == pass.
 Individually: `test_protocol`, `test_health`, `test_thread_safety`,
-`test_config_flow`, `test_lifecycle`, `test_monthly`, `test_calibration`. All standalone (stub HA, including a
+`test_config_flow`, `test_lifecycle`, `test_monthly`, `test_calibration`, `test_brine_monitor`. All standalone (stub HA, including a
 functional in-memory `Store` stub); only `voluptuous` is required, for the
 config-flow suite.
 
